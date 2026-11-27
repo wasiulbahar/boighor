@@ -23,7 +23,7 @@ from flask import Flask, abort, jsonify, redirect, render_template, request, sen
 
 import pipeline
 
-VERSION = "0.6.2"
+VERSION = "0.7.0"
 PORT = 5000          # PC browser (http://127.0.0.1:5000)
 PHONE_PORT = 5443    # phone (https: browsers only allow the live camera on secure pages)
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
@@ -34,6 +34,7 @@ DB = DATA / "library.db"
 # Columns are only ever ADDED in new versions (never renamed/removed), so old databases keep working.
 BOOK_FIELDS = ["isbn13", "isbn10", "isbn_source", "title", "title_en", "subtitle", "authors", "authors_en",
                "translator", "editor", "publisher", "edition", "first_published", "year", "pages", "language",
+               "printer",
                "price", "cover_artist", "categories", "description", "cover_url", "source", "read_by",
                "duplicate_of"]
 PERSONAL_FIELDS = ["shelf", "rating", "review", "date_read", "tags", "location", "lent_to", "copies", "notes"]
@@ -442,6 +443,29 @@ def photo(pid):
     return send_file(buf, mimetype="image/jpeg", max_age=3600)
 
 
+@app.post("/photo/<int:pid>/rotate")
+def photo_rotate(pid):
+    """Turn or mirror a photo for good: {"op": "left" | "right" | "flip"}. The book is then read again."""
+    from PIL import Image
+    p = q("SELECT * FROM photos WHERE id=?", (pid,), one=True) or abort(404)
+    op = {"left": Image.Transpose.ROTATE_90, "right": Image.Transpose.ROTATE_270,
+          "flip": Image.Transpose.FLIP_LEFT_RIGHT}.get((request.get_json(silent=True) or {}).get("op"))
+    if op is None:
+        abort(400, "op must be left, right or flip")
+    img = Image.open(PHOTOS / p["file"]).convert("RGB").transpose(op)
+    name = f"{p['book_id']}/{uuid.uuid4().hex}.jpg"  # new name: no stale thumbnails anywhere
+    img.save(PHOTOS / name, "JPEG", quality=92)
+    run("UPDATE photos SET file=?, crop=NULL, corners=NULL, crop_by=NULL WHERE id=?", (name, pid))
+    for f in (p["file"], p["crop"]):  # the old crop no longer fits the turned photo
+        if f:
+            (PHOTOS / f).unlink(missing_ok=True)
+    b = q("SELECT status FROM books WHERE id=?", (p["book_id"],), one=True)
+    if b and b["status"] != "capturing":
+        run("UPDATE books SET status='queued', retry_at=?, updated_at=? WHERE id=?", (time.time() + 4, now(), p["book_id"]))
+    sync_folder(p["book_id"])
+    return jsonify(ok=True)
+
+
 @app.post("/photo/<int:pid>/kind")
 def photo_kind(pid):
     """User says what the photo is (cover / details / barcode). The book is then read again with that."""
@@ -479,11 +503,11 @@ def photo_crop(pid):
 
 @app.get("/cover/<int:bid>")
 def cover(bid):
-    p = (q("SELECT id, crop FROM photos WHERE book_id=? AND kind='cover' ORDER BY id LIMIT 1", (bid,), one=True)
-         or q("SELECT id, crop FROM photos WHERE book_id=? AND IFNULL(kind,'')<>'barcode' ORDER BY id LIMIT 1",
+    p = (q("SELECT id, file, crop FROM photos WHERE book_id=? AND kind='cover' ORDER BY id LIMIT 1", (bid,), one=True)
+         or q("SELECT id, file, crop FROM photos WHERE book_id=? AND IFNULL(kind,'')<>'barcode' ORDER BY id LIMIT 1",
               (bid,), one=True))
-    if p:
-        return redirect(url_for("photo", pid=p["id"], thumb=1, v=p["crop"] or None))  # new crop = new URL, no stale cache
+    if p:  # new crop / turned photo = new URL, so no stale cached thumbnail
+        return redirect(url_for("photo", pid=p["id"], thumb=1, v=(p["crop"] or p["file"]).rsplit("/", 1)[-1][:12]))
     b = q("SELECT cover_url FROM books WHERE id=?", (bid,), one=True)
     if b and b["cover_url"]:
         return redirect(b["cover_url"])
@@ -885,7 +909,7 @@ def test_key():
 
 
 EXPORT_COLS = ["id", "title", "title_en", "subtitle", "authors", "authors_en", "translator", "editor", "publisher",
-               "edition", "first_published", "year", "pages", "language", "price", "isbn13", "isbn10", "categories",
+               "edition", "first_published", "year", "printer", "pages", "language", "price", "isbn13", "isbn10", "categories",
                "cover_artist", "description", "shelf", "rating", "review", "date_read", "tags", "location",
                "lent_to", "copies", "notes", "status", "created_at"]
 

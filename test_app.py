@@ -152,6 +152,19 @@ def main():
     assert not list(folder.glob(f"{ids['r02']:04d} - *"))
     print("ok straighten + Pictures folder")
 
+    # rotate / flip: the photo itself turns, crop is reset, the book is read again
+    ph = A.photos_of(ids["s04"])[0]
+    from PIL import Image
+    w0, h0 = Image.open(A.PHOTOS / ph["file"]).size
+    assert c.post(f"/photo/{ph['id']}/rotate", json={"op": "left"}).status_code == 200
+    ph2 = A.q("SELECT * FROM photos WHERE id=?", (ph["id"],), one=True)
+    assert Image.open(A.PHOTOS / ph2["file"]).size == (h0, w0) and ph2["file"] != ph["file"] and not ph2["crop"]
+    assert not (A.PHOTOS / ph["file"]).exists(), "old file removed"
+    assert c.post(f"/photo/{ph['id']}/rotate", json={"op": "sideways"}).status_code == 400
+    assert A.q("SELECT status FROM books WHERE id=?", (ids["s04"],), one=True)["status"] == "queued"
+    A.process_one(ids["s04"])
+    print("ok rotate / flip")
+
     # choosing a photo's type on the PC sticks through re-reading
     s05 = A.photos_of(ids["s05"])
     det = next(p for p in s05 if p["kind"] == "details")

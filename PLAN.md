@@ -188,6 +188,18 @@ This confirms the approach before anything else is built.
 wasiulbahar.com (content.json; images site/img/tools/boighor*). For each new release: upload the setup as
 `Boighor-Setup.exe`.
 
+**v0.7.0 (2026-11-28): details pages read properly; rotate / flip.**
+- Tesseract reads imprint pages column by column (all labels, then all values). OCR now uses word positions
+  (TSV via `-c tessedit_create_tsv=1`, no config file) and rebuilds the page row by row, so
+  "প্রকাশক  পাঞ্জেরী পাবলিকেশন্স লি." is one line again.
+- Labels: Bangla labels must end there (প্রকাশক ≠ প্রকাশকাল; ঃ counts as a colon); "দ্বিতীয় মুদ্রণ" = edition,
+  bare "মুদ্রণ" = printer (new field); editor; "Cover Design by"; MRP. Label + column gap/colon preferred,
+  so the copyright sentence "প্রকাশক এবং ..." isn't the publisher.
+- Also read from the details page: Bangla title + author at the top, English title/author ("... / by ..."),
+  "First Published in ...", the year. Tested on a real Panjeree imprint page: every field right.
+- Book page: ⟲ ⟳ ⇋ per photo (saved for good, crop reset, book read again).
+- Book numbers stay 1, 2, 3... after deletions (0.6.2): the rest move up, folders renamed.
+
 **v0.6.1 (2026-11-28):** QR code failed (HTTP 500) when it was the first request after start: zxingcpp's
 C++ runtime DLL (msvcp140-<hash>.dll in site-packages\zxing_cpp.libs) wasn't bundled; the exe only had numpy's
 identical copy, findable after numpy loads. Fix: pipeline imports numpy first + build.ps1 bundles zxing_cpp.libs.

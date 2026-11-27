@@ -16,6 +16,8 @@
   .fields .wide { grid-column:1 / -1 }
   .bar { position:sticky; bottom:0; background:var(--bg); padding:12px 0; display:flex; gap:10px; flex-wrap:wrap; border-top:1px solid var(--line) }
   .meta { font-size:13px; color:var(--muted); margin:-6px 0 14px }
+  .turn button { background:var(--card); border:1px solid var(--line); border-radius:6px; padding:0 7px; margin-left:3px; font-size:15px; cursor:pointer; line-height:1.5 }
+  .turn button:hover { border-color:var(--accent) }
   select.kind { width:auto; padding:2px 6px; font-size:12px }
   button.link { background:none; border:0; padding:0; font:inherit; color:var(--accent); cursor:pointer; text-decoration:underline }
   dialog#cropper { border:0; border-radius:12px; padding:16px; max-width:96vw; max-height:96vh; background:#222; color:#fff }
@@ -46,13 +48,14 @@
 <div class="wrap">
   <div class="photos">
     {% for p in photos %}
-    <figure><a href="/photo/{{ p.id }}" target="_blank"><img src="/photo/{{ p.id }}?thumb=1&v={{ p.crop or '' }}" alt="{{ p.kind or 'photo' }}"></a>
+    <figure><a href="/photo/{{ p.id }}" target="_blank"><img src="/photo/{{ p.id }}?thumb=1&v={{ (p.crop or p.file)[-16:] }}" alt="{{ p.kind or 'photo' }}"></a>
       <figcaption><select class="kind" aria-label="What is this photo?" onchange="setKind({{ p.id }}, this.value)">
           {% if not p.kind %}<option value="" selected>Photo type…</option>{% endif %}
           {% for k, n in [('cover','Cover'), ('details','Details page'), ('barcode','Barcode')] %}
           <option value="{{ k }}" {{ 'selected' if p.kind == k }}>{{ n }}</option>{% endfor %}
         </select>{% if p.crop %} · straightened{% endif %}
         · <button type="button" class="link" onclick="openCrop({{ p.id }}, {{ p.corners or 'null' }})">✂ Crop / straighten</button>
+        · <span class="turn"><button type="button" title="Rotate left" aria-label="Rotate left" onclick="turn({{ p.id }}, 'left')">⟲</button><button type="button" title="Rotate right" aria-label="Rotate right" onclick="turn({{ p.id }}, 'right')">⟳</button><button type="button" title="Flip (mirror)" aria-label="Flip" onclick="turn({{ p.id }}, 'flip')">⇋</button></span>
         {% if p.crop %} · <a href="/photo/{{ p.id }}?orig=1" target="_blank">original</a>{% endif %}</figcaption></figure>
     {% else %}<p class="muted">No photos.</p>{% endfor %}
   </div>
@@ -144,6 +147,11 @@ async function saveCrop(off) {
   if (r.ok) location.reload(); else alert(await r.text());
 }
 window.addEventListener('resize', () => cropDialog.open && draw());
+async function turn(pid, op) {
+  const r = await fetch('/photo/' + pid + '/rotate', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({op})});
+  if (!r.ok) return alert(await r.text());
+  location.reload();  // shows the turned photo; the book is read again in the background
+}
 async function setKind(pid, kind) {
   const r = await fetch('/photo/' + pid + '/kind', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({kind})});
   if (!r.ok) return alert(await r.text());

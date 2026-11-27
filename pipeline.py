@@ -25,15 +25,25 @@ BN_DIGITS = str.maketrans("০১২৩৪৫৬৭৮৯", "0123456789")
 BENGALI = re.compile(r"[\u0980-\u09FF]")
 HTTP_TIMEOUT = 20
 
-# Labels printed on Bangla details pages. Separator is often ':' or bisarga 'ঃ'.
+# Labels printed on details (imprint) pages, Bangla and English. A Bangla label must end there:
+# "প্রকাশক" (publisher) must not match "প্রকাশকাল" (publication date). Order matters: edition before printer,
+# because "দ্বিতীয় মুদ্রণ" is an edition but a bare "মুদ্রণ" is the printer.
+BN_END = r"(?![\u0980-\u0982\u0984-\u09FF])"  # next char isn't a Bangla letter (\u0983 U+0983 is used as a colon)
+ORDINAL = r"(?:দ্বিতীয়|তৃতীয়|চতুর্থ|পঞ্চম|ষষ্ঠ|সপ্তম|অষ্টম|নবম|দশম|[০-৯0-9]+\s*(?:তম|ম|য়|র্থ|ষ্ঠ)?)"
 LABELS = {
-    "publisher": r"প্রকাশক|প্রকাশনায়|প্রকাশনা|Publisher|Published by",
-    "first_published": r"প্রথম প্রকাশ|প্রকাশকাল|First published|First edition",
-    "edition": r"(?:দ্বিতীয়|তৃতীয়|চতুর্থ|পঞ্চম)?\s*(?:মুদ্রণ|সংস্করণ)|Edition|Reprint",
-    "cover_artist": r"প্রচ্ছদ|Cover",
-    "price": r"মূল্য|দাম|Price",
-    "translator": r"অনুবাদ(?:ক)?|Translat(?:or|ed by)",
+    "edition": (rf"{ORDINAL}\s*(?:মুদ্রণ|সংস্করণ|প্রকাশ){BN_END}|পুনর্মুদ্রণ{BN_END}|সংস্করণ{BN_END}"
+                r"|(?:Second|Third|Fourth|Fifth|Sixth|\d+(?:st|nd|rd|th))\s+(?:edition|printing|print|impression)\b"
+                r"|Reprint(?:ed)?\b"),
+    "first_published": rf"প্রকাশকাল{BN_END}|প্রথম প্রকাশ{BN_END}|First published(?: in)?\b|First edition\b",
+    "publisher": rf"প্রকাশক{BN_END}|প্রকাশনায়{BN_END}|প্রকাশনা{BN_END}|Publisher\b|Published by\b",
+    "printer": rf"মুদ্রণ{BN_END}|মুদ্রক{BN_END}|মুদ্রাকর{BN_END}|Printed (?:at|by)\b|Printer\b",
+    "cover_artist": (rf"প্রচ্ছদ(?:\s*(?:পরিকল্পনা|শিল্পী|ও অলংকরণ))?{BN_END}"
+                     r"|Cover (?:design(?:ed)?\s*by|design|by|artist)\b"),
+    "price": rf"মূল্য{BN_END}|দাম{BN_END}|Price\b|MRP\b",
+    "translator": rf"অনুবাদক?{BN_END}|Translat(?:or|ed by)\b",
+    "editor": rf"সম্পাদনা{BN_END}|সম্পাদক{BN_END}|Edited by\b|Editor\b",
 }
+ANY_LABEL = re.compile("|".join(f"(?:{v})" for v in LABELS.values()) + r"|©|স্বত্ব|ISBN|আইএসবিএন", re.I)
 
 
 def nfc(s):
@@ -94,16 +104,68 @@ def clean_isbn(s: str) -> str:
 
 
 # ---------- text fields ----------
+def _year(text: str) -> str | None:
+    m = re.search(r"(?<!\d)(19\d\d|20\d\d)(?!\d)", (text or "").translate(BN_DIGITS))
+    return m.group(1) if m else None
+
+
 def parse_fields(text: str) -> dict:
+    """Facts printed on a details page: publisher, dates, edition, printer, cover artist, price, translator,
+    editor, plus the title/author printed at the top and the English block ("Title / by Author / ...")."""
     out = {}
-    for line in text.splitlines():
-        line = line.strip()
-        for field, label in LABELS.items():
-            if field in out:
-                continue
-            m = re.match(rf"(?:{label})\s*[:ঃ\-–—]?\s*(.+)", line, re.I)
-            if m and m.group(1).strip(" :ঃ-"):
-                out[field] = m.group(1).strip(" :ঃ-")
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    # pass 1: label then a column gap or ":" (a real "label  value" row); pass 2: plain space, short values only,
+    # so a sentence like "প্রকাশক এবং স্বত্বাধিকারীর লিখিত অনুমতি ছাড়া..." isn't taken as the publisher
+    for strict in (True, False):
+        for line in lines:
+            for field, label in LABELS.items():
+                if field in out:
+                    continue
+                sep = r"(?:\s{2,}|\s*[:ঃ\-–—]\s*)" if strict else r"\s+"
+                m = re.match(rf"(?:{label}){sep}(.*)", line, re.I)
+                if not m or (not strict and len(m.group(1).split()) > 6):
+                    continue
+                val = m.group(1).strip(" :ঃ-–—")
+                again = re.match(rf"(?:{label})\s*[:ঃ\-–—]?\s*(.*)", val, re.I)  # "প্রকাশকাল  প্রথম প্রকাশ : ..."
+                if again:
+                    val = again.group(1).strip(" :ঃ-–—")
+                if field == "edition":  # keep which edition it is: "দ্বিতীয় মুদ্রণ: মার্চ ২০২৩"
+                    val = (m.group(0)[: m.start(1)].strip(" :ঃ-–—") + (": " + val if val else "")).strip()
+                if val and re.search(r"[\w\u0980-\u09FF]{2}", val):
+                    out[field] = val
+                break  # one label per line
+
+    # Bangla title and author printed at the top, above the first label / © line
+    top = []
+    for line in lines:
+        if ANY_LABEL.match(line) or line.startswith("("):
+            break
+        top.append(line)
+    base = lambda l: len(re.findall(r"[\u0985-\u09B9\u09DC-\u09DF]", l))
+    bangla = [l for l in top if base(l) >= 3 and len(BENGALI.findall(l)) / max(1, len(l.replace(" ", ""))) >= 0.7
+              and not re.search(r"[0-9০-৯]{3}", l)]
+    if bangla:
+        out["title"] = bangla[0]
+        if len(bangla) > 1 and len(bangla[1].split()) <= 6 and ":" not in bangla[1]:
+            out["authors"] = bangla[1]
+
+    # English block: "Thar: Bede Janagoshthir Bhasha" / "by Habibur Rahman" / "First Published in February 2022"
+    for i, line in enumerate(lines):
+        m = re.match(r"by\s+(.{3,})", line, re.I)
+        if m and i and "authors_en" not in out:
+            prev = lines[i - 1]
+            if len(re.findall(r"[A-Za-z]", prev)) >= 4 and not BENGALI.search(prev) and not ANY_LABEL.match(prev):
+                out["title_en"], out["authors_en"] = prev.strip(), m.group(1).strip()
+        m = re.search(r"First published(?: in)?\s+(.+)", line, re.I)
+        if m and "first_published" not in out:
+            out["first_published"] = m.group(1).strip()
+        m = re.match(r"by\s+(.+(?:Publication|Publisher|Prokash|Prokashoni|Books|Press|Ltd)\.?.*)", line, re.I)
+        if m and "publisher" not in out:
+            out["publisher"] = m.group(1).strip()
+
+    year = _year(out.get("first_published", "")) or _year(out.get("edition", ""))
+    if year:
+        out["year"] = year
     return out
 
 
@@ -129,7 +191,7 @@ def classify(text: str, has_barcode: bool) -> str:
     """barcode / details / cover, from what was found on the photo."""
     if has_barcode:
         return "barcode"
-    if parse_fields(text) or find_isbns(text) or len(text_lines(text)) >= 10:
+    if any(k in LABELS for k in parse_fields(text)) or find_isbns(text) or len(text_lines(text)) >= 10:
         return "details"
     return "cover"
 
@@ -155,16 +217,50 @@ def load_variants(path: Path) -> dict:
 
 
 def ocr(img) -> str:
+    """Text in reading order, rebuilt row by row from word positions, so a label in one column and its
+    value in the next column end up on the same line ("প্রকাশক  পাঞ্জেরী পাবলিকেশন্স লি."), as on the page."""
     import cv2
     with tempfile.TemporaryDirectory() as tmp:
         png = Path(tmp) / "p.png"
         cv2.imwrite(str(png), img)
         r = subprocess.run(
-            [tesseract_exe(), str(png), "stdout", "--tessdata-dir", str(TESSDATA), "-l", "ben+eng"],
+            [tesseract_exe(), str(png), "stdout", "--tessdata-dir", str(TESSDATA), "-l", "ben+eng",
+             "-c", "tessedit_create_tsv=1", "-c", "tessedit_create_txt=0"],  # no config file needed
             capture_output=True, text=True, encoding="utf-8",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    return nfc(r.stdout)
+    return nfc(rows_from_tsv(r.stdout))
+
+
+def rows_from_tsv(tsv: str) -> str:
+    lines = {}
+    for row in tsv.splitlines()[1:]:
+        f = row.split("\t")
+        if len(f) < 12 or f[0] != "5" or not f[11].strip():
+            continue
+        key = (f[2], f[3], f[4])  # block, paragraph, line: Tesseract's own line (robust to a slight tilt)
+        x, y, w, h = map(int, f[6:10])
+        ln = lines.setdefault(key, {"x0": x, "y0": y, "x1": x + w, "y1": y + h, "words": []})
+        ln["x0"], ln["y0"] = min(ln["x0"], x), min(ln["y0"], y)
+        ln["x1"], ln["y1"] = max(ln["x1"], x + w), max(ln["y1"], y + h)
+        ln["words"].append((x, f[11]))
+    rows = []  # lines from different columns that sit at the same height become one row
+    for ln in sorted(lines.values(), key=lambda l: (l["y0"] + l["y1"]) / 2):
+        for row in rows:
+            ov = min(row["y1"], ln["y1"]) - max(row["y0"], ln["y0"])
+            h = min(row["y1"] - row["y0"], ln["y1"] - ln["y0"])
+            side = all(ln["x0"] >= o["x1"] or ln["x1"] <= o["x0"] for o in row["lines"])
+            if h > 0 and ov >= 0.5 * h and side:
+                row["lines"].append(ln)
+                row["y0"], row["y1"] = min(row["y0"], ln["y0"]), max(row["y1"], ln["y1"])
+                break
+        else:
+            rows.append({"y0": ln["y0"], "y1": ln["y1"], "lines": [ln]})
+    out = []
+    for row in sorted(rows, key=lambda r: r["y0"]):
+        parts = [" ".join(t for _, t in sorted(l["words"])) for l in sorted(row["lines"], key=lambda l: l["x0"])]
+        out.append("  ".join(parts))
+    return "\n".join(out)
 
 
 def barcode_isbns(variants: dict) -> list[str]:

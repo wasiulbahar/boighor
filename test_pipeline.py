@@ -20,7 +20,7 @@ def test_isbn():
 def test_fields_and_classify():
     page = "প্রকাশক : অন্যপ্রকাশ\nপ্রথম প্রকাশঃ ফেব্রুয়ারি ২০০৫\nপ্রচ্ছদ: ধ্রুব এষ\nমূল্য : ২৫০ টাকা"
     assert p.parse_fields(page) == {"publisher": "অন্যপ্রকাশ", "first_published": "ফেব্রুয়ারি ২০০৫",
-                                    "cover_artist": "ধ্রুব এষ", "price": "২৫০ টাকা"}
+                                    "cover_artist": "ধ্রুব এষ", "price": "২৫০ টাকা", "year": "2005"}
     assert p.classify(page, False) == "details"
     assert p.classify("নক্ষত্রের রাত\nহুমায়ূন আহমেদ", False) == "cover"
     assert p.classify("", True) == "barcode"
@@ -30,6 +30,39 @@ def test_fields_and_classify():
     assert p.title_guess("iff\nক্র") == ""                     # too short in either script
     # English cover read with ben+eng: stray Bangla-looking noise must not become the title
     assert p.title_guess("রণ পো\nPRISONERS\nOF GEOGRAPHY\nTEN MAPS THAT TELL YOU") == "PRISONERS"
+
+
+def test_details_page():
+    """A real Bangla imprint page (labels in one column, values in the next), as rebuilt row by row."""
+    rows = "\n".join([
+        "ঠার : বেদে জনগোষ্ঠীর ভাষা", "হাবিবুর রহমান", "লেখক",
+        "প্রকাশক এবং স্বত্বাধিকারীর লিখিত অনুমতি ছাড়া এই বইয়ের কোনো অংশের",
+        "প্রকাশক  পাঞ্জেরী পাবলিকেশন্স লি.", "৪৩ শিল্পাচার্য জয়নুল আবেদিন সড়ক",
+        "ফোন  ৮৮০ ২ ৪৭১১৭৬৬৮", "প্রকাশকাল  প্রথম প্রকাশ : ফেব্রুয়ারি ২০২২", "প্রচ্ছদ  রাজীব রাজু",
+        "অঙ্গসজ্জা  মো. আল-আমিন", "মুদ্রণ  বারতোপা প্রিন্টার্স লি.", "মূল্য  ৮০০ টাকা",
+        "Thar: Bede Janagoshthir Bhasha", "by Habibur Rahman", "Cover Design by Rajib Raju",
+        "First Published in February 2022", "by Panjeree Publications Ltd.", "MRP : Taka 800 / US $ 40",
+        "ISBN : 978-984-634-507-0"])
+    f = p.parse_fields(rows)
+    assert f == {"publisher": "পাঞ্জেরী পাবলিকেশন্স লি.", "first_published": "ফেব্রুয়ারি ২০২২",
+                 "cover_artist": "রাজীব রাজু", "printer": "বারতোপা প্রিন্টার্স লি.", "price": "৮০০ টাকা",
+                 "title": "ঠার : বেদে জনগোষ্ঠীর ভাষা", "authors": "হাবিবুর রহমান",
+                 "title_en": "Thar: Bede Janagoshthir Bhasha", "authors_en": "Habibur Rahman", "year": "2022"}, f
+    # "দ্বিতীয় মুদ্রণ" is an edition, a bare "মুদ্রণ" is the printer; English editions too
+    f = p.parse_fields("\n".join(["দ্বিতীয় মুদ্রণ : মার্চ ২০২৩", "মুদ্রণ : সালমানী প্রিন্টার্স", "সম্পাদনা : আনিসুজ্জামান"]))
+    assert f["edition"] == "দ্বিতীয় মুদ্রণ: মার্চ ২০২৩" and f["printer"] == "সালমানী প্রিন্টার্স"
+    assert f["editor"] == "আনিসুজ্জামান" and f["year"] == "2023"
+    assert p.parse_fields("\n".join(["Second Edition: 2019", "Printed by Star Press"]))["edition"] == "Second Edition: 2019"
+    # columns: Tesseract reads labels and values as separate lines; positions put them back on one row
+    head = ["level", "page", "block", "par", "line", "word", "left", "top", "width", "height", "conf", "text"]
+    words = [(5, 1, 1, 1, 1, 1, 100, 500, 80, 30, 90, "প্রকাশক"),
+             (5, 1, 1, 1, 2, 1, 100, 560, 90, 30, 90, "মূল্য"),
+             (5, 1, 2, 1, 1, 1, 300, 502, 120, 30, 90, "অন্যপ্রকাশ"),
+             (5, 1, 2, 1, 2, 1, 300, 561, 60, 30, 90, "২৫০"),
+             (5, 1, 2, 1, 2, 2, 370, 561, 60, 30, 90, "টাকা")]
+    tsv = "\n".join("\t".join(map(str, r)) for r in [head] + words)
+    assert p.rows_from_tsv(tsv) == "\n".join(["প্রকাশক  অন্যপ্রকাশ", "মূল্য  ২৫০ টাকা"])
+
 
 
 def test_merge(monkeypatch_reads=None):

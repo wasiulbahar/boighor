@@ -13,3 +13,6 @@ tessdata/
 webtest_raw/
 inbox/
 out/
+
+# your own photos used for testing (not published)
+inbox_web/x01/
