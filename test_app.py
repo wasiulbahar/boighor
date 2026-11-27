@@ -197,10 +197,26 @@ def main():
     print("ok import: 4 books from 7 loose photos")
 
     # the phone shows the book's place in the library, not the internal id (which keeps counting after deletions)
-    cur = c.get("/api/current").json
-    done = A.q("SELECT COUNT(*) n FROM books WHERE id<? AND status<>'capturing'", (cur["id"],), one=True)["n"]
-    assert cur["number"] == done + 1 and cur["number"] <= cur["id"]
-    print("ok phone book number")
+    # numbers stay 1, 2, 3... : delete books in the middle and the rest move up, folders and photos follow
+    for ph in c.get("/api/current").json["photos"]:  # (a book the phone is still filling is kept; empty it first)
+        c.delete(f"/api/photos/{ph['id']}")
+    A.run("UPDATE books SET status='final' WHERE status IN ('queued','processing')")  # nothing being read
+    ids = [r["id"] for r in A.q("SELECT id FROM books WHERE status<>'capturing' ORDER BY id")]
+    keep = ids[-1]
+    title = A.q("SELECT title FROM books WHERE id=?", (keep,), one=True)["title"]
+    nphotos = len(A.photos_of(keep))
+    while A.q("SELECT COUNT(*) n FROM books WHERE status<>'capturing'", one=True)["n"] > 2:
+        c.post("/book/2", data={"action": "delete"})  # numbers shift after each delete: always remove #2
+    rows = A.q("SELECT id, title FROM books WHERE status<>'capturing' ORDER BY id")
+    assert [r["id"] for r in rows] == [1, 2] and rows[1]["title"] == title, [tuple(r) for r in rows]
+    assert len(A.photos_of(2)) == nphotos, "photos move with their book"
+    assert list(A.photos_folder().glob("0002 - *")) and not list(A.photos_folder().glob(f"{keep:04d} - *"))
+    assert c.get("/api/current").json["id"] == 3, "the phone's next book is 3"
+    # delete everything: the next book is Book 1 again
+    while A.q("SELECT COUNT(*) n FROM books WHERE status<>'capturing'", one=True)["n"]:
+        c.post("/book/1", data={"action": "delete"})
+    assert c.get("/api/current").json["id"] == 1
+    print("ok book numbers after deletions")
 
     # https certificate is created once and reused
     assert A.ensure_cert() == A.ensure_cert()

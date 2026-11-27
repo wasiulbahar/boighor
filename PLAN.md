@@ -183,6 +183,17 @@ Run the reading step on 10–15 real books (mostly Bangla, with a few English on
 some with all three photos and some with a cover only). Report how many fields come out right.
 This confirms the approach before anything else is built.
 
+**Published (2026-11-28):** public repo github.com/wasiulbahar/boighor, release v0.6.0 with `Boighor-Setup.exe`
+(fixed asset name so `releases/latest/download/Boighor-Setup.exe` always works). Tools card first on
+wasiulbahar.com (content.json; images site/img/tools/boighor*). For each new release: upload the setup as
+`Boighor-Setup.exe`.
+
+**v0.6.1 (2026-11-28):** QR code failed (HTTP 500) when it was the first request after start: zxingcpp's
+C++ runtime DLL (msvcp140-<hash>.dll in site-packages\zxing_cpp.libs) wasn't bundled; the exe only had numpy's
+identical copy, findable after numpy loads. Fix: pipeline imports numpy first + build.ps1 bundles zxing_cpp.libs.
+Phone shows the book's place in the library (not the id) and resyncs with the PC every 3 s; ?scan=1 is removed
+after use so reloads (iPhone reloads after the camera) don't reopen the scanner.
+
 **v0.6.0 (2026-11-28): import photos taken earlier + livelier phone.**
 - Import (PC "Import" page: pick photos / a folder / drag & drop; phone "⇪ Import many photos"): originals are
   staged, quickly read (barcode, one small OCR pass, EXIF time) and grouped into books by `pipeline.group_photos`:

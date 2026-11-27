@@ -170,9 +170,12 @@ async function pump() {
       queue.shift();
       if (u.bookId === book.id) await load();
     } catch (e) {
+      if (e.status === 409) {  // that book was closed or deleted on the PC: the photo goes to the current book
+        try { const cur = await api('/api/current'); u.bookId = cur.id; if (book) book = cur; render(); continue; } catch (e2) {}
+      }
       if (e.status >= 400 && e.status < 500) {  // the PC refused this file: retrying won't help
         queue.shift(); u.el.remove(); render();
-        toast(/closed/.test(e.message) ? 'That book was closed; photo skipped.' : "Couldn't use that file (not a photo the PC can read). Skipped.");
+        toast("Couldn't use that file (not a photo the PC can read). Skipped.");
         continue;
       }
       u.el.className = 'thumb err'; await new Promise(r => setTimeout(r, 3000));  // Wi-Fi hiccup: try again

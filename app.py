@@ -23,7 +23,7 @@ from flask import Flask, abort, jsonify, redirect, render_template, request, sen
 
 import pipeline
 
-VERSION = "0.6.1"
+VERSION = "0.6.2"
 PORT = 5000          # PC browser (http://127.0.0.1:5000)
 PHONE_PORT = 5443    # phone (https: browsers only allow the live camera on secure pages)
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
@@ -115,6 +115,38 @@ def set_setting(k, v):
 
 def now():
     return datetime.now().isoformat(timespec="seconds")
+
+
+def compact_numbers():
+    """Keep book numbers 1, 2, 3... with no gaps: after deleting books, the rest move up in their original order
+    (their Pictures folders are renamed to match) and the next new book takes the next number.
+    Waits while books are being read, so no result is ever written to a renumbered book."""
+    for r in q("SELECT id FROM books WHERE status='capturing'"):  # empty 'taking photos' books: drop
+        if not photos_of(r["id"]):
+            run("DELETE FROM books WHERE id=?", (r["id"],))
+            if get_settings().get("current_book") == str(r["id"]):
+                set_setting("current_book", "")
+    if not q("SELECT 1 FROM books WHERE status IN ('queued','processing')", one=True):
+        ids = [r["id"] for r in q("SELECT id FROM books ORDER BY status='capturing', id")]  # finished first
+        cur = get_settings().get("current_book")
+        for new, old in enumerate(ids, 1):  # ascending, so the new number is always free
+            if new == old:
+                continue
+            with con() as c:
+                c.execute("UPDATE books SET id=? WHERE id=?", (new, old))
+                c.execute("UPDATE photos SET book_id=? WHERE book_id=?", (new, old))
+                c.execute("UPDATE books SET duplicate_of=? WHERE duplicate_of=?", (new, old))
+            if cur == str(old):
+                set_setting("current_book", str(new))
+                cur = str(new)
+            try:  # Pictures/Boighor/0005 - Title -> 0001 - Title
+                root = photos_folder()
+                for d in list(root.glob(f"{old:04d} - *")) if root.exists() else []:
+                    d.rename(root / (f"{new:04d}" + d.name[4:]))
+            except OSError:
+                traceback.print_exc()
+            sync_folder(new)
+    run("UPDATE sqlite_sequence SET seq=(SELECT IFNULL(MAX(id), 0) FROM books) WHERE name='books'")
 
 
 def current_book_id():
@@ -291,9 +323,7 @@ def book_json(r):
 @app.get("/api/current")
 def api_current():
     bid = current_book_id()
-    # what the phone shows: the book's place in the library (ids keep counting after deletions)
-    number = q("SELECT COUNT(*) n FROM books WHERE id<? AND status<>'capturing'", (bid,), one=True)["n"] + 1
-    return jsonify(id=bid, number=number, photos=[{"id": p["id"]} for p in photos_of(bid)])
+    return jsonify(id=bid, number=bid, photos=[{"id": p["id"]} for p in photos_of(bid)])  # same number as the PC
 
 
 @app.post("/api/books/<int:bid>/photos")
@@ -773,6 +803,7 @@ def book_save(bid):
         run("DELETE FROM photos WHERE book_id=?", (bid,))
         run("DELETE FROM books WHERE id=?", (bid,))
         sync_folder(bid)
+        compact_numbers()
         return redirect(url_for("review_next", after=bid) if request.form.get("review") else url_for("catalog"))
     if action == "reprocess":
         run("UPDATE books SET status='queued', updated_at=? WHERE id=?", (now(), bid))
@@ -964,6 +995,7 @@ def main():
         take_over_port()  # older/other version: replace it (data is kept)
 
     init_db()
+    compact_numbers()
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=import_worker, daemon=True).start()
     threading.Thread(target=resync_all, daemon=True).start()  # make sure the Pictures folder is complete
