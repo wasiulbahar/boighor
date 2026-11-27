@@ -196,6 +196,12 @@ def main():
     assert again.json.get("dup"), "photos already added are never imported twice"
     print("ok import: 4 books from 7 loose photos")
 
+    # the phone shows the book's place in the library, not the internal id (which keeps counting after deletions)
+    cur = c.get("/api/current").json
+    done = A.q("SELECT COUNT(*) n FROM books WHERE id<? AND status<>'capturing'", (cur["id"],), one=True)["n"]
+    assert cur["number"] == done + 1 and cur["number"] <= cur["id"]
+    print("ok phone book number")
+
     # https certificate is created once and reused
     assert A.ensure_cert() == A.ensure_cert()
 

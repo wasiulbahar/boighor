@@ -10,6 +10,7 @@ import time
 import unicodedata
 from pathlib import Path
 
+import numpy  # noqa: F401  load first: zxingcpp's C++ runtime DLL is found via numpy's DLL folder in the exe
 import requests
 
 try:  # iPhone photos copied to a PC are often HEIC

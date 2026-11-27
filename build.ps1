@@ -14,11 +14,16 @@ python test_app.py;      if ($LASTEXITCODE) { throw "test_app failed" }
 # 2. Tesseract (exe + only the DLLs it needs) must be in .\tesseract
 if (-not (Test-Path tesseract\tesseract.exe)) { throw "tesseract\ folder missing (see PLAN.md)" }
 
+# zxingcpp loads its C++ runtime from site-packages\zxing_cpp.libs, which PyInstaller doesn't pick up by itself
+$zxLibs = python -c "import zxingcpp, os; print(os.path.join(os.path.dirname(os.path.dirname(zxingcpp.__file__)), 'zxing_cpp.libs'))"
+if (-not (Test-Path $zxLibs)) { throw "zxing_cpp.libs not found at $zxLibs" }
+
 # 3. One-file exe with templates, OCR engine and Bangla/English language data inside
 python -m PyInstaller --noconfirm --clean --onefile --windowed --name Boighor --icon boighor.ico `
   --add-data "templates;templates" `
   --add-data "boighor.ico;." `
   --collect-all pillow_heif `
+  --add-binary "$zxLibs\*;zxing_cpp.libs" `
   --add-data "tesseract;tesseract" `
   --add-data "tessdata/ben.traineddata;tessdata" `
   --add-data "tessdata/eng.traineddata;tessdata" `

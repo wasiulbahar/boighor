@@ -133,7 +133,7 @@ async function api(url, opts) {
 }
 
 function render() {
-  $('title').textContent = 'Book ' + book.id;
+  $('title').textContent = 'Book ' + (book.number || book.id);
   const mine = queue.filter(u => u.bookId === book.id);
   const n = book.photos.length + mine.length;
   $('count').textContent = n ? n + ' photo' + (n > 1 ? 's' : '') : '';
@@ -148,7 +148,10 @@ function render() {
   if (!box.children.length) box.innerHTML = '<span class="hint">No photos yet</span>';
   $('next').disabled = !n;
 }
-async function load() { book = await api('/api/current'); render(); }
+async function load() {
+  const b = await api('/api/current'), sig = JSON.stringify(b);
+  if (sig !== load._sig || !book) { load._sig = sig; book = b; render(); }
+}
 
 // ---------- uploads: one at a time, retried until they succeed ----------
 function enqueue(blob, previewUrl, isbn) {
@@ -199,10 +202,10 @@ for (const id of ['fileCam', 'fileGal']) $(id).onchange = async e => { const fs 
 $('next').onclick = async () => {
   const b = $('next'); b.disabled = true; b.textContent = 'Saving…';
   while (queue.some(u => u.bookId === book.id)) await new Promise(r => setTimeout(r, 300));
-  const closing = book.id;
+  const closing = book.id, closingNumber = book.number || book.id;
   try {
     const nb = await api(`/api/books/${closing}/close`, {method:'POST'});
-    $('thumbs').classList.add('out'); celebrate(closing);
+    $('thumbs').classList.add('out'); celebrate(closingNumber);
     await new Promise(r => setTimeout(r, 380));
     book = nb; $('thumbs').classList.remove('out');
   } catch (e) { toast(e.message); }
@@ -302,6 +305,7 @@ $('fileBulk').onchange = async e => {
 async function recent() {
   try {
     const [rows, st] = await Promise.all([api('/api/recent'), api('/api/stats')]);
+    if (!uploading && !queue.length && !$('next').textContent.startsWith('Saving')) load().catch(() => {});  // follow changes made on the PC
     showStats(st);
     const sig = JSON.stringify(rows);
     if (sig === recent._sig) return;          // nothing changed: don't redraw (no flicker)
@@ -368,7 +372,7 @@ async function ping() {
 }
 load().catch(() => { offline = true; $('lost').hidden = false; });
 recent(); setInterval(recent, 3000); setInterval(ping, 4000);
-if (new URLSearchParams(location.search).get('scan')) startScan();
+if (new URLSearchParams(location.search).get('scan')) { history.replaceState(null, '', location.pathname); startScan(); }
 </script>
 </body>
 </html>

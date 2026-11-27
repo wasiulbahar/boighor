@@ -23,7 +23,7 @@ from flask import Flask, abort, jsonify, redirect, render_template, request, sen
 
 import pipeline
 
-VERSION = "0.6.0"
+VERSION = "0.6.1"
 PORT = 5000          # PC browser (http://127.0.0.1:5000)
 PHONE_PORT = 5443    # phone (https: browsers only allow the live camera on secure pages)
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
@@ -291,7 +291,9 @@ def book_json(r):
 @app.get("/api/current")
 def api_current():
     bid = current_book_id()
-    return jsonify(id=bid, photos=[{"id": p["id"]} for p in photos_of(bid)])
+    # what the phone shows: the book's place in the library (ids keep counting after deletions)
+    number = q("SELECT COUNT(*) n FROM books WHERE id<? AND status<>'capturing'", (bid,), one=True)["n"] + 1
+    return jsonify(id=bid, number=number, photos=[{"id": p["id"]} for p in photos_of(bid)])
 
 
 @app.post("/api/books/<int:bid>/photos")
