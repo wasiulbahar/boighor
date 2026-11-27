@@ -1,0 +1,160 @@
+{% extends "base.html" %}
+{% block title %}{{ b.title or 'Book' }} · Boighor{% endblock %}
+{% block head %}
+<style>
+  .wrap { display:grid; grid-template-columns:minmax(260px, 420px) 1fr; gap:28px; align-items:start }
+  .photos { position:sticky; top:16px; display:grid; gap:12px }
+  .photos figure { margin:0; background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden }
+  .photos img { width:100%; display:block }
+  .photos figcaption { font-size:12px; color:var(--muted); padding:4px 10px }
+  .problems { background:var(--warnbg); color:var(--warn); border-radius:10px; padding:10px 16px; margin-bottom:16px }
+  .problems ul { margin:4px 0 0; padding-left:20px }
+  fieldset { border:1px solid var(--line); border-radius:12px; background:var(--card); padding:14px 18px 18px; margin:0 0 16px }
+  legend { padding:0 6px; font-weight:600 }
+  .fields { display:grid; grid-template-columns:repeat(2, 1fr); gap:10px 16px }
+  .fields label { font-size:13px; color:var(--muted); display:block }
+  .fields .wide { grid-column:1 / -1 }
+  .bar { position:sticky; bottom:0; background:var(--bg); padding:12px 0; display:flex; gap:10px; flex-wrap:wrap; border-top:1px solid var(--line) }
+  .meta { font-size:13px; color:var(--muted); margin:-6px 0 14px }
+  select.kind { width:auto; padding:2px 6px; font-size:12px }
+  button.link { background:none; border:0; padding:0; font:inherit; color:var(--accent); cursor:pointer; text-decoration:underline }
+  dialog#cropper { border:0; border-radius:12px; padding:16px; max-width:96vw; max-height:96vh; background:#222; color:#fff }
+  dialog#cropper::backdrop { background:#000a }
+  .cw { position:relative; display:inline-block; touch-action:none; user-select:none }
+  .cw img { display:block; max-width:88vw; max-height:78vh }
+  .cw svg { position:absolute; inset:0; width:100%; height:100%; pointer-events:none }
+  .h { position:absolute; width:26px; height:26px; margin:-13px 0 0 -13px; border-radius:50%; background:#fff; border:3px solid #1f8a6d; cursor:grab; box-shadow:0 0 0 2px #0006 }
+  .cbar { display:flex; gap:10px; margin-top:12px; align-items:center } .cbar .muted { color:#bbb; flex:1; font-size:13px }
+  @media (max-width: 800px) { .wrap { grid-template-columns:1fr } .photos { position:static } .fields { grid-template-columns:1fr } }
+</style>
+{% endblock %}
+{% block body %}
+{% set label = {'isbn13':'ISBN','isbn10':'ISBN-10','title_en':'Title (English spelling)','authors_en':'Authors (English spelling)',
+   'first_published':'First published','cover_artist':'Cover artist','date_read':'Date read','lent_to':'Lent to'} %}
+{% if request.args.get('saved') %}<div class="note">Saved.</div>{% endif %}
+<h2 style="margin:0 0 4px">#{{ b.id }} · {{ b.title or '(untitled)' }}</h2>
+<div class="meta">
+  <span class="badge {{ b.status }}">{{ STATUS_LABEL[b.status] }}</span>
+  {% if b.source %} · data from {{ {'openlibrary':'Open Library','google':'Google Books','gemini':'Gemini (read from photos)','ocr':'free OCR (read from photos)'}.get(b.source, b.source) }}{% endif %}
+  {% if b.isbn_source %} · ISBN from {{ b.isbn_source }}{% endif %}
+  {% if b.duplicate_of %} · <a href="/book/{{ b.duplicate_of }}">see possible duplicate #{{ b.duplicate_of }}</a>{% endif %}
+</div>
+{% if b.status in ('queued', 'processing') %}<div class="note warn">This book is still being processed. Refresh in a moment.</div>{% endif %}
+<div class="note warn" id="rereading" hidden>Reading the book again with the new photo type… this page refreshes when it's done.</div>
+{% if problems %}<div class="problems"><b>Please check</b><ul>{% for p in problems %}<li>{{ p }}</li>{% endfor %}</ul></div>{% endif %}
+
+<div class="wrap">
+  <div class="photos">
+    {% for p in photos %}
+    <figure><a href="/photo/{{ p.id }}" target="_blank"><img src="/photo/{{ p.id }}?thumb=1&v={{ p.crop or '' }}" alt="{{ p.kind or 'photo' }}"></a>
+      <figcaption><select class="kind" aria-label="What is this photo?" onchange="setKind({{ p.id }}, this.value)">
+          {% if not p.kind %}<option value="" selected>Photo type…</option>{% endif %}
+          {% for k, n in [('cover','Cover'), ('details','Details page'), ('barcode','Barcode')] %}
+          <option value="{{ k }}" {{ 'selected' if p.kind == k }}>{{ n }}</option>{% endfor %}
+        </select>{% if p.crop %} · straightened{% endif %}
+        · <button type="button" class="link" onclick="openCrop({{ p.id }}, {{ p.corners or 'null' }})">✂ Crop / straighten</button>
+        {% if p.crop %} · <a href="/photo/{{ p.id }}?orig=1" target="_blank">original</a>{% endif %}</figcaption></figure>
+    {% else %}<p class="muted">No photos.</p>{% endfor %}
+  </div>
+
+  <form method="post">
+    <input type="hidden" name="review" value="{{ review or '' }}">
+    <fieldset><legend>Book details</legend>
+      <div class="fields">
+        {% for f in editable %}
+        <div class="{{ 'wide' if f in ('title','description','categories') }}">
+          <label for="f_{{ f }}">{{ label.get(f, f.replace('_',' ')|capitalize) }}</label>
+          {% if f == 'description' %}<textarea id="f_{{ f }}" name="{{ f }}" rows="3">{{ b[f] or '' }}</textarea>
+          {% else %}<input id="f_{{ f }}" name="{{ f }}" value="{{ b[f] or '' }}">{% endif %}
+        </div>
+        {% endfor %}
+      </div>
+    </fieldset>
+    <fieldset><legend>My copy</legend>
+      <div class="fields">
+        {% for f in personal %}
+        <div class="{{ 'wide' if f in ('review','notes') }}">
+          <label for="f_{{ f }}">{{ label.get(f, f.replace('_',' ')|capitalize) }}</label>
+          {% if f == 'shelf' %}<select id="f_{{ f }}" name="shelf">{% for s in shelves %}<option {{ 'selected' if (b.shelf or '') == s }}>{{ s }}</option>{% endfor %}</select>
+          {% elif f == 'rating' %}<select id="f_{{ f }}" name="rating">{% for r in ['', '1','2','3','4','5'] %}<option value="{{ r }}" {{ 'selected' if (b.rating or '') == r }}>{{ '★' * (r|int) if r else '–' }}</option>{% endfor %}</select>
+          {% elif f == 'date_read' %}<input type="date" id="f_{{ f }}" name="{{ f }}" value="{{ b[f] or '' }}">
+          {% elif f in ('review','notes') %}<textarea id="f_{{ f }}" name="{{ f }}" rows="2">{{ b[f] or '' }}</textarea>
+          {% else %}<input id="f_{{ f }}" name="{{ f }}" value="{{ b[f] or '' }}">{% endif %}
+        </div>
+        {% endfor %}
+      </div>
+    </fieldset>
+    <div class="bar">
+      {% if review %}
+        <button class="btn primary" name="action" value="finalise_next">Finalise &amp; next</button>
+        <button class="btn" name="action" value="skip">Skip</button>
+      {% else %}
+        <button class="btn primary" name="action" value="{{ 'save' if b.status == 'final' else 'finalise' }}">{{ 'Save' if b.status == 'final' else 'Finalise' }}</button>
+      {% endif %}
+      <button class="btn" name="action" value="save">Save only</button>
+      <button class="btn" name="action" value="reprocess" title="Read the photos again (e.g. after adding a Gemini key)">Read photos again</button>
+      <button class="btn danger" name="action" value="delete" onclick="return confirm('Delete this book and its photos? This cannot be undone.')">Delete</button>
+    </div>
+  </form>
+</div>
+
+<dialog id="cropper">
+  <div class="cw" id="cw"><img id="cimg" alt="photo to crop"><svg><polygon id="poly" fill="#1f8a6d33" stroke="#3fd3a8" stroke-width="2"/></svg></div>
+  <div class="cbar">
+    <span class="muted">Drag the 4 dots onto the book's corners.</span>
+    <button class="btn" type="button" onclick="cropDialog.close()">Cancel</button>
+    <button class="btn" type="button" onclick="saveCrop(true)">Don't crop</button>
+    <button class="btn primary" type="button" onclick="saveCrop(false)">Straighten</button>
+  </div>
+</dialog>
+<script>
+const cropDialog = document.getElementById('cropper'), cimg = document.getElementById('cimg'), cw = document.getElementById('cw');
+let cropPid = null, pts = [], handles = [];
+function openCrop(pid, corners) {
+  cropPid = pid;
+  cimg.onload = () => {
+    const W = cimg.naturalWidth, H = cimg.naturalHeight;
+    pts = corners || [[W*.06, H*.06], [W*.94, H*.06], [W*.94, H*.94], [W*.06, H*.94]];
+    pts = pts.map(p => [p[0] / W, p[1] / H]);           // keep as fractions of the photo
+    handles.forEach(h => h.remove()); handles = pts.map((_, i) => {
+      const h = document.createElement('div'); h.className = 'h'; cw.appendChild(h);
+      const moveTo = ev => {
+        const r = cimg.getBoundingClientRect();
+        pts[i] = [Math.min(1, Math.max(0, (ev.clientX - r.left) / r.width)), Math.min(1, Math.max(0, (ev.clientY - r.top) / r.height))];
+        draw();
+      };
+      h.onpointerdown = e => { e.preventDefault(); h.setPointerCapture(e.pointerId); h.onpointermove = moveTo; };
+      h.onpointerup = ev => { if (h.onpointermove) moveTo(ev); h.onpointermove = null; };
+      return h;
+    });
+    draw();
+  };
+  cimg.src = '/photo/' + pid + '?orig=1';
+  cropDialog.showModal();
+}
+function draw() {
+  const r = cimg.getBoundingClientRect();
+  handles.forEach((h, i) => { h.style.left = pts[i][0] * r.width + 'px'; h.style.top = pts[i][1] * r.height + 'px'; });
+  document.getElementById('poly').setAttribute('points', pts.map(p => `${p[0] * r.width},${p[1] * r.height}`).join(' '));
+}
+async function saveCrop(off) {
+  const W = cimg.naturalWidth, H = cimg.naturalHeight;
+  const body = off ? {off: true} : {corners: pts.map(p => [p[0] * W, p[1] * H])};
+  const r = await fetch('/photo/' + cropPid + '/crop', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  if (r.ok) location.reload(); else alert(await r.text());
+}
+window.addEventListener('resize', () => cropDialog.open && draw());
+async function setKind(pid, kind) {
+  const r = await fetch('/photo/' + pid + '/kind', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({kind})});
+  if (!r.ok) return alert(await r.text());
+  const n = document.getElementById('rereading');
+  n.hidden = false;  // the book is read again with the new photo type; refresh when done
+  clearTimeout(window._kt); window._kt = setTimeout(waitDone, 6000);
+}
+async function waitDone() {
+  const s = await (await fetch('/api/book/{{ b.id }}/status')).json();
+  if (s.status === 'queued' || s.status === 'processing') return (window._kt = setTimeout(waitDone, 2000));
+  location.reload();
+}
+</script>
+{% endblock %}

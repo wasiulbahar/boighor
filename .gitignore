@@ -1,0 +1,15 @@
+# build outputs (installers go to GitHub Releases, not the repo)
+build/
+dist/
+release/
+*.spec
+__pycache__/
+
+# OCR engine + language data: recreated by `python setup_ocr.py`
+tesseract/
+tessdata/
+
+# local test material
+webtest_raw/
+inbox/
+out/

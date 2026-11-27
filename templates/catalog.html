@@ -1,0 +1,106 @@
+{% extends "base.html" %}
+{% block head %}
+<style>
+  .top { display:grid; grid-template-columns:1fr auto; gap:24px; align-items:start; margin-bottom:24px }
+  .progress { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px 20px }
+  .progress .nums { display:flex; gap:28px; flex-wrap:wrap }
+  .progress .n { font-size:26px; font-weight:700; line-height:1.1 } .progress .l { font-size:13px; color:var(--muted) }
+  .phone { display:flex; gap:14px; align-items:center; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px 16px; max-width:380px }
+  .phone img { width:120px; height:120px; image-rendering:pixelated }
+  .phone code { font-size:13px; word-break:break-all }
+  form.search { display:flex; gap:10px; margin-bottom:18px } form.search input { max-width:420px }
+  form.search select { width:auto }
+  .grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(160px, 1fr)); gap:18px }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; overflow:hidden; text-decoration:none; color:inherit; display:flex; flex-direction:column }
+  .card:hover { border-color:#c9c3b8 }
+  .card .img { aspect-ratio:3/4; background:#efebe3; display:flex; align-items:center; justify-content:center; color:var(--muted); font-size:13px; padding:8px; text-align:center }
+  .card .img img { width:100%; height:100%; object-fit:cover }
+  .card .t { padding:8px 10px 2px; font-weight:600; font-size:14px; line-height:1.35 }
+  .card .a { padding:0 10px; font-size:13px; color:var(--muted) }
+  .card .s { padding:6px 10px 10px; margin-top:auto }
+  .empty { text-align:center; padding:60px 20px; color:var(--muted) }
+</style>
+{% endblock %}
+{% block body %}
+{% if request.args.get('done') %}<div class="note">Nothing left to review. 🎉</div>{% endif %}
+{% if request.args.get('imported') %}<div class="note">{{ request.args.get('imported') }} books added from your photos. They're being read now; this page updates by itself.</div>{% endif %}
+<div class="top">
+  <div class="progress">
+    <div class="nums" id="stats">
+      <div><div class="n" data-k="total">–</div><div class="l">Books</div></div>
+      <div><div class="n" data-k="final">–</div><div class="l">Done</div></div>
+      <div><div class="n" data-k="review">–</div><div class="l">Need review</div></div>
+      <div><div class="n" data-k="waiting">–</div><div class="l">Waiting / processing</div></div>
+    </div>
+  </div>
+  <div class="phone" id="phone">
+    <img id="qr" src="/qr.png?u={{ phone_url|urlencode }}" alt="QR code to open the phone camera page">
+    <div><b>Add books from your phone</b>
+      <button class="btn" type="button" id="qrRefresh" title="Make a new code (e.g. after switching Wi-Fi)" style="padding:2px 10px; font-size:13px; margin-left:6px">↻ Refresh</button><br>
+      <span class="muted" id="qrHint">Same Wi-Fi as this PC. Scan the code or open:</span><br><code id="plink">{{ phone_url }}</code>
+      <details class="muted" style="font-size:13px; margin-top:6px"><summary>Phone can't connect?</summary>
+        <p style="margin:6px 0">1. Phone and this PC on the <b>same Wi-Fi</b> (not mobile data, not a guest network).</p>
+        <p style="margin:6px 0">2. When Windows asked about the firewall, <b>Private networks</b> must be allowed.</p>
+        <p style="margin:6px 0">3. Still "Site can't be reached"? Some routers keep Wi-Fi devices apart ("AP isolation").
+          Turn on the phone's <b>hotspot</b>, connect this PC to it, and scan the new code here.</p>
+        <p style="margin:6px 0">Tip: on the phone, <b>Add to Home Screen</b> gives Boighor an app icon.</p>
+      </details></div>
+  </div>
+</div>
+
+<form class="search" method="get">
+  <input name="q" value="{{ q }}" placeholder="Search title, author, publisher, ISBN (বাংলা or English)">
+  <select name="status" onchange="this.form.submit()">
+    <option value="">All books</option>
+    {% for k in ['final','review','queued','processing'] %}<option value="{{ k }}" {{ 'selected' if status == k }}>{{ STATUS_LABEL[k] }}</option>{% endfor %}
+  </select>
+  <button class="btn">Search</button>
+</form>
+
+{% if books %}
+<div class="grid">
+  {% for b in books %}
+  <a class="card" href="/book/{{ b.id }}">
+    <div class="img"><img src="/cover/{{ b.id }}" alt="" loading="lazy" data-t="{{ b.title or 'No cover' }}" onerror="this.replaceWith(this.dataset.t)"></div>
+    <div class="t">{{ b.title or '(untitled)' }}</div>
+    <div class="a">{{ b.authors or '' }}</div>
+    <div class="s"><span class="badge {{ b.status }}">#{{ b.id }} · {{ STATUS_LABEL[b.status] }}</span></div>
+  </a>
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty">{% if q or status %}No books match.{% else %}No books yet. Scan the QR code with your phone to start.{% endif %}</div>
+{% endif %}
+
+<script>
+let last = null;
+async function stats() {
+  try {
+    const s = await (await fetch('/api/stats')).json();
+    const v = { final: s.final||0, review: s.review||0, waiting: (s.queued||0)+(s.processing||0) };
+    v.total = v.final + v.review + v.waiting;
+    for (const el of document.querySelectorAll('#stats .n')) el.textContent = v[el.dataset.k];
+    // new or finished books: refresh the grid (not while typing a search or reading the tips)
+    const sig = JSON.stringify(v);
+    const busy = document.activeElement && document.activeElement.name === 'q' || document.querySelector('details[open]');
+    if (last && sig !== last && !busy) location.reload();
+    last = sig;
+  } catch (e) {}
+}
+stats(); setInterval(stats, 3000);
+
+// Phone code: follows the PC's network by itself (Wi-Fi <-> hotspot), and can be refreshed by hand.
+const qr = document.getElementById('qr'), plink = document.getElementById('plink'), qrHint = document.getElementById('qrHint');
+async function phoneLink(force) {
+  try {
+    const r = await (await fetch('/api/phone-link')).json();
+    qrHint.textContent = r.online ? 'Same Wi-Fi as this PC. Scan the code or open:' : "This PC isn't on a network. Connect it to Wi-Fi (or the phone's hotspot).";
+    qr.style.opacity = r.online ? 1 : .25;
+    if (force || r.url !== plink.textContent) { plink.textContent = r.url; qr.src = '/qr.png?u=' + encodeURIComponent(r.url) + '&t=' + Date.now(); }
+  } catch (e) {}
+}
+qr.onerror = () => setTimeout(() => { qr.src = '/qr.png?t=' + Date.now(); }, 2000);  // didn't load: try again
+document.getElementById('qrRefresh').onclick = () => phoneLink(true);
+setInterval(phoneLink, 5000);
+</script>
+{% endblock %}

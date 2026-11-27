@@ -1,0 +1,59 @@
+{% extends "base.html" %}
+{% block title %}Settings · Boighor{% endblock %}
+{% block head %}
+<style>
+  form { max-width:640px }
+  fieldset { border:1px solid var(--line); border-radius:12px; background:var(--card); padding:14px 18px 18px; margin:0 0 18px }
+  legend { padding:0 6px; font-weight:600 }
+  .opt { display:flex; gap:10px; align-items:flex-start; margin:8px 0 } .opt input { width:auto; margin-top:5px }
+  .row { display:flex; gap:10px; align-items:center }
+  label.sm { font-size:13px; color:var(--muted); display:block; margin:10px 0 2px }
+</style>
+{% endblock %}
+{% block body %}
+<h2 style="margin-top:0">Settings</h2>
+{% if msg %}<div class="note {{ 'warn' if 'not' in msg }}">{{ msg }}</div>{% endif %}
+<form method="post">
+  <fieldset><legend>Which books do you want to check?</legend>
+    <label class="opt"><input type="radio" name="review_mode" value="problems" {{ 'checked' if s.review_mode != 'all' }}>
+      <span><b>Only books with problems</b> (recommended)<br><span class="muted">Books that were read cleanly are finished automatically. You can still edit them any time.</span></span></label>
+    <label class="opt"><input type="radio" name="review_mode" value="all" {{ 'checked' if s.review_mode == 'all' }}>
+      <span><b>Every book</b><br><span class="muted">Each new book waits for you to check and finalise it.</span></span></label>
+  </fieldset>
+
+  <fieldset><legend>Gemini (optional, reads covers much better)</legend>
+    <p class="muted" style="margin-top:0">Without a key the app uses free offline OCR, which reads ISBNs and details pages well but struggles with decorative cover fonts.
+      Get a free key at <b>aistudio.google.com</b> → Get API key. Only cover / details photos of books that weren't found online are sent to Google.</p>
+    {% if masked %}
+      <div class="row"><span>Saved key: <code>{{ masked }}</code></span>
+        <button class="btn" type="button" onclick="testKey(this)">Test key</button>
+        <button class="btn danger" name="action" value="remove_key">Remove key</button></div>
+      <label class="sm" for="k">Replace key</label>
+    {% else %}<label class="sm" for="k">Paste API key</label>{% endif %}
+    <input id="k" name="gemini_key" type="password" autocomplete="off" placeholder="AIza…">
+    <label class="sm" for="m">Model</label>
+    <input id="m" name="gemini_model" value="{{ s.gemini_model }}">
+  </fieldset>
+  <fieldset><legend>Photos folder</legend>
+    <p class="muted" style="margin-top:0">Every photo you take is also kept here, one folder per book
+      (e.g. <code>0001 - Prisoners of Geography\cover.jpg</code>, plus <code>cover (straightened).jpg</code> when cropped).
+      These are the same files as in the app, so they use no extra disk space.</p>
+    <label class="sm" for="pf">Folder</label>
+    <input id="pf" name="photos_folder" value="{{ folder }}">
+    <div class="row" style="margin-top:10px">
+      <button class="btn" type="button" onclick="fetch('/settings/open-folder',{method:'POST'})">Open folder</button>
+      <button class="btn" type="button" onclick="fetch('/settings/resync',{method:'POST'}).then(()=>this.textContent='✓ Updating…')">Rebuild folder</button>
+    </div>
+  </fieldset>
+  <button class="btn primary">Save settings</button>
+</form>
+<p class="muted" style="margin-top:28px; font-size:13px">Boighor {{ version }} · Your library is stored in <code>{{ data_dir }}</code>.
+  Updating Boighor (running a newer Boighor.exe) keeps everything in this folder.</p>
+<script>
+async function testKey(btn) {
+  btn.textContent = 'Testing…';
+  const r = await (await fetch('/settings/test-key', {method:'POST'})).json();
+  btn.textContent = r.ok ? '✓ Works' : '✕ ' + r.message;
+}
+</script>
+{% endblock %}

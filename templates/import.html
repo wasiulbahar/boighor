@@ -1,0 +1,175 @@
+{% extends "base.html" %}
+{% block title %}Import photos · Boighor{% endblock %}
+{% block head %}
+<style>
+  .drop { border:2px dashed #cfc8bb; border-radius:14px; background:var(--card); padding:26px; text-align:center }
+  .drop.over { border-color:var(--accent); background:var(--okbg) }
+  .drop .btns { display:flex; gap:10px; justify-content:center; margin-top:12px; flex-wrap:wrap }
+  .status { margin:14px 0; font-weight:600 } .status .muted { font-weight:400 }
+  .opts { display:flex; gap:18px; align-items:center; flex-wrap:wrap; margin:6px 0 16px }
+  .opts label { display:flex; gap:8px; align-items:center } .opts input { width:auto }
+  .group { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:10px 14px; margin-bottom:12px }
+  .ghead { display:flex; gap:10px; align-items:center; margin-bottom:8px; font-size:14px }
+  .ghead b { font-size:15px } .ghead .sp { flex:1 }
+  .items { display:flex; gap:10px; overflow-x:auto; padding-bottom:4px }
+  .it { flex:0 0 auto; width:132px; font-size:12px }
+  .it img { width:132px; height:170px; object-fit:cover; border-radius:8px; display:block; background:#efebe3 }
+  .it select { width:100%; padding:2px 4px; font-size:12px; margin-top:4px }
+  .it .acts { display:flex; justify-content:space-between; margin-top:3px }
+  .it button { background:none; border:0; padding:2px 0; font:inherit; font-size:12px; color:var(--accent); cursor:pointer; text-decoration:underline }
+  .it button.rm { color:#b3261e }
+  .it .nm { color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+  .bar { position:sticky; bottom:0; background:var(--bg); padding:12px 0; display:flex; gap:10px; border-top:1px solid var(--line) }
+  .howto { font-size:14px; color:var(--muted); margin:0 0 14px }
+</style>
+{% endblock %}
+{% block body %}
+<h2 style="margin:0 0 4px">Import photos</h2>
+<p class="howto">For photos you took earlier, without Boighor running. Boighor sorts them into books by when they were taken,
+  barcodes, and covers; you check the result before anything is added.
+  Photos in <b>one folder per book</b> become one book each. File names containing <i>cover</i>, <i>details</i> or <i>barcode</i> are used as the photo's type.</p>
+
+<div class="drop" id="drop">
+  <b>Drag photos or folders here</b>
+  <div class="btns">
+    <button class="btn" type="button" onclick="document.getElementById('pickFiles').click()">Choose photos…</button>
+    <button class="btn" type="button" onclick="document.getElementById('pickDir').click()">Choose a folder…</button>
+  </div>
+  <div class="muted" style="font-size:13px; margin-top:8px">JPEG, PNG and iPhone HEIC photos. Photos imported before are skipped.
+    From the phone: <b>Import many photos</b> at the bottom of the phone page.</div>
+  <input type="file" id="pickFiles" accept="image/*,.heic,.heif" multiple hidden>
+  <input type="file" id="pickDir" webkitdirectory multiple hidden>
+</div>
+
+<div class="status" id="status"></div>
+
+<div class="opts" id="opts" hidden>
+  <label><input type="checkbox" id="coverFirst" {{ 'checked' if cover_first }}> Every book starts with its cover photo</label>
+  <span class="muted" style="font-size:13px">Wrong grouping? Use <b>New book from here</b> and <b>Join with previous</b>.</span>
+</div>
+<div id="groups"></div>
+
+<div class="bar" id="bar" hidden>
+  <button class="btn primary" id="commit">Add books to catalog</button>
+  <button class="btn danger" id="clear">Discard these photos</button>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+let uploading = 0, uploaded = 0, skipped = 0, failed = 0;
+
+async function upload(files) {
+  files = files.filter(f => /^image\//.test(f.type) || /\.(heic|heif|jpe?g|png|webp)$/i.test(f.name));
+  uploading += files.length;
+  for (const f of files) {
+    const fd = new FormData();
+    fd.append('photo', f, f.name);
+    fd.append('path', f.webkitRelativePath || f._path || f.name);
+    fd.append('mtime', f.lastModified || '');
+    try {
+      const r = await fetch('/api/import/upload', {method: 'POST', body: fd});
+      if (r.ok) { (await r.json()).dup ? skipped++ : uploaded++; } else failed++;
+    } catch (e) { failed++; }
+    showStatus();
+  }
+  uploading -= files.length;
+  refresh();
+}
+
+for (const id of ['pickFiles', 'pickDir']) $(id).onchange = e => { const fs = [...e.target.files]; e.target.value = ''; upload(fs); };
+
+// drag & drop, including whole folders
+const drop = $('drop');
+drop.ondragover = e => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = async e => {
+  e.preventDefault(); drop.classList.remove('over');
+  const files = [];
+  async function walk(entry, path) {
+    if (entry.isFile) {
+      await new Promise(res => entry.file(f => { f._path = path + f.name; files.push(f); res(); }, res));
+    } else if (entry.isDirectory) {
+      const reader = entry.createReader();
+      let batch;
+      do { batch = await new Promise(res => reader.readEntries(res, () => res([]))); for (const en of batch) await walk(en, path + entry.name + '/'); }
+      while (batch.length);
+    }
+  }
+  const entries = [...e.dataTransfer.items].map(i => i.webkitGetAsEntry && i.webkitGetAsEntry()).filter(Boolean);
+  if (entries.length) { for (const en of entries) await walk(en, ''); } else files.push(...e.dataTransfer.files);
+  upload(files);
+};
+
+let state = null;
+function showStatus() {
+  const c = (state && state.counts) || {};
+  const reading = (c.new || 0) + (c.reading || 0), ready = c.ready || 0;
+  const parts = [];
+  if (uploading) parts.push(`Uploading… ${uploaded + skipped + failed} done`);
+  if (reading) parts.push(`Looking at photos… ${reading} to go`);
+  if (!uploading && !reading && ready) parts.push(`${ready} photos → ${state.groups.length} books. Check the groups below, then add them.`);
+  if (skipped) parts.push(`<span class="muted">${skipped} already imported before, skipped</span>`);
+  if (failed || c.error) parts.push(`<span class="muted">${(failed || 0) + (c.error || 0)} files couldn't be read</span>`);
+  $('status').innerHTML = parts.join(' · ');
+}
+
+const KINDS = [['cover', 'Cover'], ['details', 'Details page'], ['barcode', 'Barcode']];
+function render() {
+  const box = $('groups'); box.innerHTML = '';
+  state.groups.forEach((g, gi) => {
+    const d = document.createElement('div'); d.className = 'group';
+    const isbn = (g.find(i => i.isbn) || {}).isbn;
+    d.innerHTML = `<div class="ghead"><b>Book ${gi + 1}</b><span class="muted">${g.length} photo${g.length > 1 ? 's' : ''}${isbn ? ' · ISBN ' + isbn : ''}</span><span class="sp"></span></div><div class="items"></div>`;
+    if (gi > 0) {
+      const j = document.createElement('button'); j.className = 'btn'; j.type = 'button'; j.textContent = 'Join with previous book';
+      j.onclick = () => post(g[0].id, {split: 'join'});
+      d.querySelector('.ghead').appendChild(j);
+    }
+    g.forEach((it, ii) => {
+      const e = document.createElement('div'); e.className = 'it';
+      e.innerHTML = `<img src="/import/thumb/${it.id}" alt="" loading="lazy"><select></select>
+        <div class="acts">${ii > 0 ? '<button type="button" class="split">New book from here</button>' : '<span></span>'}<button type="button" class="rm">Remove</button></div>
+        <div class="nm"></div>`;
+      const sel = e.querySelector('select');
+      for (const [k, n] of KINDS) sel.add(new Option(n, k, false, it.kind === k));
+      sel.onchange = () => post(it.id, {kind: sel.value});
+      e.querySelector('.nm').textContent = (it.folder ? it.folder + '/' : '') + (it.name || '');
+      e.querySelector('.rm').onclick = () => post(it.id, {remove: true});
+      const sp = e.querySelector('.split'); if (sp) sp.onclick = () => post(it.id, {split: 'new'});
+      d.querySelector('.items').appendChild(e);
+    });
+    box.appendChild(d);
+  });
+  const any = state.groups.length > 0;
+  $('opts').hidden = $('bar').hidden = !any;
+  $('commit').textContent = `Add ${state.groups.length} book${state.groups.length === 1 ? '' : 's'} to catalog`;
+}
+
+async function post(id, body) {
+  await fetch('/api/import/item/' + id, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  refresh(true);
+}
+let lastSig = '';
+async function refresh(force) {
+  state = await (await fetch('/api/import/state')).json();
+  showStatus();
+  const sig = JSON.stringify(state.groups);
+  if (force || sig !== lastSig) { lastSig = sig; render(); }
+}
+$('coverFirst').onchange = async e => {
+  await fetch('/api/import/options', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({cover_first: e.target.checked})});
+  refresh(true);
+};
+$('commit').onclick = async () => {
+  const r = await fetch('/api/import/commit', {method: 'POST'});
+  if (!r.ok) return alert((await r.text()).replace(/<[^>]+>/g, ' ').trim());
+  const n = (await r.json()).books;
+  location.href = '/?imported=' + n;
+};
+$('clear').onclick = async () => {
+  if (!confirm('Discard all photos waiting here? (Books already in the catalog are not affected.)')) return;
+  await fetch('/api/import/clear', {method: 'POST'}); refresh(true);
+};
+refresh(); setInterval(refresh, 2500);
+</script>
+{% endblock %}

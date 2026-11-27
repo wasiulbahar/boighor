@@ -1,0 +1,374 @@
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1f6f5c">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Boighor">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<link rel="manifest" href="/manifest.json">
+<link rel="apple-touch-icon" href="/icon-180.png">
+<link rel="icon" href="/favicon.ico">
+<title>Boighor · Add books</title>
+<style>
+  * { box-sizing:border-box; -webkit-tap-highlight-color:transparent }
+  [hidden] { display:none !important }
+  body { margin:0; font:16px/1.45 "Noto Sans Bengali","Nirmala UI",system-ui,sans-serif; background:#faf8f4; color:#1f2328;
+         min-height:100dvh; padding:calc(14px + env(safe-area-inset-top)) 16px calc(18px + env(safe-area-inset-bottom)) }
+  .top { display:flex; align-items:baseline; gap:10px } h1 { font-size:24px; margin:0; flex:1 } .count { color:#6b6f76; font-size:14px }
+  .sub { color:#6b6f76; font-size:14px; margin:2px 0 10px }
+  .thumbs { display:flex; gap:10px; overflow-x:auto; min-height:112px; padding:4px 0 10px }
+  .thumb { position:relative; flex:0 0 auto; width:80px; height:104px; border-radius:8px; overflow:hidden; background:#e9e4da }
+  .thumb img { width:100%; height:100%; object-fit:cover }
+  .thumb.up::after, .thumb.err::after { position:absolute; inset:auto 0 0; color:#fff; font-size:11px; text-align:center; padding:2px }
+  .thumb.up::after { content:"Uploading…"; background:#000a } .thumb.err::after { content:"Retrying…"; background:#a15c00 }
+  .thumb.bc::before { content:"▥ barcode"; position:absolute; left:0; right:0; top:0; background:#1f8a6dcc; color:#fff; font-size:11px; text-align:center }
+  .thumb button { position:absolute; bottom:4px; right:4px; width:28px; height:28px; border-radius:14px; border:0; background:#000a; color:#fff; font-size:15px }
+  .hint { color:#8a8f96; font-size:14px; align-self:center }
+  .btn { display:flex; align-items:center; justify-content:center; gap:8px; width:100%; border:0; border-radius:14px; font:inherit; font-weight:700; padding:16px; margin:8px 0; cursor:pointer }
+  .cam { background:#1f6f5c; color:#fff; font-size:21px; padding:24px }
+  .row { display:grid; grid-template-columns:1fr 1fr; gap:10px } .row .btn { margin:0; font-size:16px; background:#fff; color:#1f2328; border:1.5px solid #d6d0c4 }
+  .next { background:#1f2328; color:#fff; font-size:18px; margin-top:14px }
+  .btn:disabled { opacity:.4 }
+  .hero { background:linear-gradient(135deg,#1f6f5c,#2b8a73); color:#fff; border-radius:18px; padding:14px 16px 12px; margin-bottom:10px;
+          box-shadow:0 6px 18px #1f6f5c33 }
+  .hero h1 { color:#fff } .hero .count, .hero .sub { color:#d7efe8 }
+  .stats { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px }
+  .stats span { background:#ffffff22; border-radius:20px; padding:3px 10px; font-size:13px }
+  .stats b { font-size:15px; display:inline-block } .stats b.bump { animation:bump .5s }
+  @keyframes bump { 40% { transform:scale(1.6) } }
+  .shelfh { font-size:15px; margin:18px 0 6px; color:#4a4f57 }
+  .shelf { display:flex; gap:12px; overflow-x:auto; padding:4px 2px 10px; scroll-snap-type:x mandatory }
+  .card { position:relative; flex:0 0 auto; width:118px; scroll-snap-align:start }
+  .card .cv { width:118px; height:156px; border-radius:10px; background:#e9e4da center/cover; display:flex; align-items:center; justify-content:center;
+              text-align:center; font-size:13px; color:#6b6f76; padding:6px; overflow:hidden; box-shadow:0 3px 10px #0002 }
+  .card .cv img { width:100%; height:100%; object-fit:cover; border-radius:10px }
+  .card .badge { position:absolute; top:6px; right:6px; width:26px; height:26px; border-radius:13px; display:flex; align-items:center; justify-content:center;
+                 font-size:14px; color:#fff; background:#1f8a6d; box-shadow:0 1px 4px #0005 }
+  .card.review .badge { background:#c27a00 } .card.busy .badge { background:#5b6068; animation:pulse 1.2s infinite }
+  @keyframes pulse { 50% { opacity:.45 } }
+  .card .ct { font-size:13px; font-weight:600; margin-top:6px; line-height:1.3; max-height:2.6em; overflow:hidden }
+  .card .cp { font-size:11.5px; color:#a15c00; line-height:1.3; max-height:3.9em; overflow:hidden }
+  .card .add { font-size:12px; color:#1f6f5c; background:none; border:0; padding:2px 0 }
+  .saved { position:fixed; left:50%; top:38%; transform:translate(-50%,-50%) scale(.6); opacity:0; pointer-events:none; z-index:10;
+           background:#1f8a6d; color:#fff; font-weight:700; font-size:20px; padding:18px 26px; border-radius:18px; box-shadow:0 10px 30px #0004;
+           transition:transform .25s cubic-bezier(.3,1.6,.6,1), opacity .25s }
+  .saved { white-space:nowrap }
+  .saved.on { transform:translate(-50%,-50%) scale(1); opacity:1 }
+  .confetti { position:fixed; top:35%; left:50%; z-index:11; pointer-events:none; font-size:22px; animation:fly 1.3s ease-out forwards }
+  @keyframes fly { to { transform:translate(var(--x), var(--y)) rotate(var(--r)); opacity:0 } }
+  .thumbs.out .thumb { transition:transform .35s ease-in, opacity .35s; transform:translateX(120%) scale(.7); opacity:0 }
+  .tip { font-size:13px; color:#6b6f76; background:#efebe3; border-radius:10px; padding:8px 12px; margin-top:14px }
+  .bulk { margin-top:16px; font-size:14px; color:#4a4f57; background:#fff; border:1px solid #e4e0d8; border-radius:12px; padding:12px }
+  .muted { color:#6b6f76 }
+  .lost { background:#fdecea; color:#8c1d18; border-radius:10px; padding:10px 12px; font-size:14px; margin-bottom:10px }
+  .toast { position:fixed; left:16px; right:16px; bottom:calc(20px + env(safe-area-inset-bottom)); background:#1f2328; color:#fff; padding:12px 14px; border-radius:10px; display:none; z-index:9 }
+  /* live barcode scanner (optional overlay) */
+  .scan { position:fixed; inset:0; background:#000; z-index:8; display:flex; flex-direction:column }
+  .scan video { flex:1; width:100%; object-fit:cover; min-height:0 }
+  .scan .band { position:absolute; left:10%; right:10%; top:38%; height:24%; border:3px solid #fff8; border-radius:10px; box-shadow:0 0 0 100vmax #0006 }
+  .scan .msg { position:absolute; left:0; right:0; top:calc(18px + env(safe-area-inset-top)); text-align:center; color:#fff; font-size:16px; text-shadow:0 1px 3px #000 }
+  .scan .close { position:absolute; left:16px; right:16px; bottom:calc(20px + env(safe-area-inset-bottom)); width:auto; background:#fff; color:#111 }
+</style>
+</head>
+<body>
+<div class="lost" id="lost" hidden><b>Can't reach the PC.</b> Check: Boighor is running on the PC (book icon next to the clock),
+  and the phone is on the same Wi-Fi as the PC. If the PC's Wi-Fi changed, scan the new QR code. Photos you take now are kept and sent when it reconnects.</div>
+<div class="hero">
+  <div class="stats"><span>📚 <b id="sTotal">–</b> books</span><span>✨ <b id="sToday">–</b> today</span>
+    <span id="sWork" hidden>⏳ <b id="sQueue">0</b> being read</span></div>
+  <div class="top"><h1 id="title">Book …</h1><span class="count" id="count"></span></div>
+  <div class="sub">Cover, details page, barcode: any of them, any order.</div>
+</div>
+<div class="thumbs" id="thumbs"><span class="hint">No photos yet</span></div>
+
+<button class="btn cam" id="cam">📷 Take photo</button>
+<div class="row">
+  <button class="btn" id="gal">🖼 From gallery</button>
+  <button class="btn" id="scanBtn">▥ Scan barcode</button>
+</div>
+<button class="btn next" id="next" disabled>Next book ➜</button>
+
+<h3 class="shelfh" id="shelfh" hidden>Your shelf</h3>
+<div class="shelf" id="recent"></div>
+<div class="saved" id="saved"></div>
+<div class="bulk">
+  <b>Photos taken earlier?</b> Send many at once; Boighor sorts them into books and you check the grouping on the PC (Import).
+  <button class="btn" id="bulkBtn" style="background:#fff;border:1.5px solid #d6d0c4;color:#1f2328;margin-top:8px">⇪ Import many photos</button>
+  <div id="bulkStatus" class="muted"></div>
+</div>
+<input type="file" id="fileBulk" accept="image/*" multiple hidden>
+<div class="tip" id="a2hs" hidden>Tip: add Boighor to your home screen (<b>Share → Add to Home Screen</b> on iPhone,
+  <b>⋮ → Add to Home screen</b> on Android) to open it like an app.</div>
+
+<input type="file" id="fileCam" accept="image/*" capture="environment" hidden>
+<input type="file" id="fileGal" accept="image/*" multiple hidden>
+
+<div class="scan" id="scan" hidden>
+  <video id="video" playsinline muted autoplay></video>
+  <div class="band"></div>
+  <div class="msg" id="scanMsg">Hold the barcode inside the box</div>
+  <button class="btn close" id="scanClose">Close</button>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let book = null;                 // {id, photos:[{id}]}
+const queue = [];                // uploads waiting: {bookId, blob, el, isbn}
+let uploading = false;
+const barcodeFor = {};           // book id -> ISBN captured by the live scanner
+
+function toast(msg) { const t = $('toast'); t.textContent = msg; t.style.display = 'block'; clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', 3200); }
+function buzz(ms) { try { navigator.vibrate && navigator.vibrate(ms); } catch (e) {} }
+async function api(url, opts) {
+  const r = await fetch(url, opts);
+  if (!r.ok) {
+    const e = new Error((await r.text()).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140) || r.status);
+    e.status = r.status; throw e;
+  }
+  return r.json();
+}
+
+function render() {
+  $('title').textContent = 'Book ' + book.id;
+  const mine = queue.filter(u => u.bookId === book.id);
+  const n = book.photos.length + mine.length;
+  $('count').textContent = n ? n + ' photo' + (n > 1 ? 's' : '') : '';
+  const box = $('thumbs'); box.innerHTML = '';
+  for (const p of book.photos) {
+    const d = document.createElement('div'); d.className = 'thumb' + (barcodeFor[book.id]?.pid === p.id ? ' bc' : '');
+    d.innerHTML = `<img src="/photo/${p.id}?thumb=1" alt="photo"><button aria-label="Delete photo">✕</button>`;
+    d.querySelector('button').onclick = async () => { await api('/api/photos/' + p.id, {method:'DELETE'}); if (barcodeFor[book.id]?.pid === p.id) delete barcodeFor[book.id]; load(); };
+    box.appendChild(d);
+  }
+  for (const u of mine) box.appendChild(u.el);
+  if (!box.children.length) box.innerHTML = '<span class="hint">No photos yet</span>';
+  $('next').disabled = !n;
+}
+async function load() { book = await api('/api/current'); render(); }
+
+// ---------- uploads: one at a time, retried until they succeed ----------
+function enqueue(blob, previewUrl, isbn) {
+  const el = document.createElement('div'); el.className = 'thumb up' + (isbn ? ' bc' : '');
+  el.innerHTML = `<img src="${previewUrl}" alt="photo">`;
+  queue.push({ bookId: book.id, blob, el, isbn }); render(); pump();
+}
+async function pump() {
+  if (uploading) return; uploading = true;
+  while (queue.length) {
+    const u = queue[0];
+    try {
+      const fd = new FormData(); fd.append('photo', u.blob, 'photo.jpg');
+      const r = await api(`/api/books/${u.bookId}/photos`, {method:'POST', body: fd});
+      if (u.isbn) barcodeFor[u.bookId] = { isbn: u.isbn, pid: r.id };
+      queue.shift();
+      if (u.bookId === book.id) await load();
+    } catch (e) {
+      if (e.status >= 400 && e.status < 500) {  // the PC refused this file: retrying won't help
+        queue.shift(); u.el.remove(); render();
+        toast(/closed/.test(e.message) ? 'That book was closed; photo skipped.' : "Couldn't use that file (not a photo the PC can read). Skipped.");
+        continue;
+      }
+      u.el.className = 'thumb err'; await new Promise(r => setTimeout(r, 3000));  // Wi-Fi hiccup: try again
+    }
+  }
+  uploading = false;
+}
+const toBlob = (c, q) => new Promise(r => c.toBlob(r, 'image/jpeg', q));
+async function shrink(file) {      // phone photos are big: 2400 px is plenty to read and quick to send
+  try {
+    const bmp = await createImageBitmap(file);
+    const s = Math.min(1, 2400 / Math.max(bmp.width, bmp.height));
+    const c = document.createElement('canvas'); c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    return await toBlob(c, 0.9);
+  } catch (e) { return file; }
+}
+async function addFiles(files) {
+  for (const f of files) enqueue(await shrink(f), URL.createObjectURL(f));
+  if (files.length > 1) toast(files.length + ' photos added to book ' + book.id);
+}
+
+$('cam').onclick = () => $('fileCam').click();
+$('gal').onclick = () => $('fileGal').click();
+for (const id of ['fileCam', 'fileGal']) $(id).onchange = async e => { const fs = [...e.target.files]; e.target.value = ''; await addFiles(fs); };
+
+$('next').onclick = async () => {
+  const b = $('next'); b.disabled = true; b.textContent = 'Saving…';
+  while (queue.some(u => u.bookId === book.id)) await new Promise(r => setTimeout(r, 300));
+  const closing = book.id;
+  try {
+    const nb = await api(`/api/books/${closing}/close`, {method:'POST'});
+    $('thumbs').classList.add('out'); celebrate(closing);
+    await new Promise(r => setTimeout(r, 380));
+    book = nb; $('thumbs').classList.remove('out');
+  } catch (e) { toast(e.message); }
+  b.textContent = 'Next book ➜'; render(); recent(); window.scrollTo(0, 0);
+};
+
+// ---------- optional live barcode scanner ----------
+const video = $('video');
+let stream = null, scanTimer = null, busy = false, detector = null;
+if ('BarcodeDetector' in window) {   // Android Chrome: decode on the phone, no upload per frame
+  try { detector = new BarcodeDetector({ formats: ['ean_13', 'upc_a'] }); } catch (e) {}
+}
+function band() {                    // only the middle strip where the barcode is held
+  const w = video.videoWidth, h = video.videoHeight;
+  const c = document.createElement('canvas');
+  const sx = w * 0.1, sy = h * 0.3, sw = w * 0.8, sh = h * 0.4;
+  const s = Math.min(1, 1000 / sw);
+  c.width = sw * s; c.height = sh * s;
+  c.getContext('2d').drawImage(video, sx, sy, sw, sh, 0, 0, c.width, c.height);
+  return c;
+}
+async function tick() {
+  if (busy || !video.videoWidth) return;
+  busy = true;
+  try {
+    const c = band();
+    let isbn = null;
+    if (detector) {
+      const hits = await detector.detect(c);
+      isbn = (hits.find(h => /^97[89]\d{10}$/.test(h.rawValue)) || {}).rawValue || null;
+    } else {
+      isbn = (await api('/api/scan', { method: 'POST', body: await toBlob(c, 0.7) })).isbn;
+    }
+    if (isbn) {
+      if (barcodeFor[book.id] && barcodeFor[book.id].isbn !== isbn) { $('scanMsg').textContent = 'Different book? Close, then tap Next first'; }
+      else {
+        buzz([60, 40, 60]);
+        const full = document.createElement('canvas'); full.width = video.videoWidth; full.height = video.videoHeight;
+        full.getContext('2d').drawImage(video, 0, 0);
+        const blob = await toBlob(full, 0.92);
+        barcodeFor[book.id] = { isbn, pid: -1 };
+        stopScan(); enqueue(blob, URL.createObjectURL(blob), isbn); toast('✓ Barcode ' + isbn);
+      }
+    }
+  } catch (e) {}
+  busy = false;
+}
+async function startScan() {
+  if (!window.isSecureContext) {  // live camera needs the secure link; go there and start scanning straight away
+    if (confirm('Live scanning opens the secure link. The first time, your phone shows a "not private" warning: tap Advanced → Proceed (Android) or Show Details → visit this website (iPhone). Continue?'))
+      location.href = {{ secure_url|tojson }} + '?scan=1';
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia) return toast('Live scanning is not available here. Use 📷 Take photo instead.');
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+  } catch (e) { return toast('Camera not allowed. Use 📷 Take photo instead.'); }
+  const track = stream.getVideoTracks()[0];
+  try { await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) {}
+  video.srcObject = stream; $('scan').hidden = false; $('scanMsg').textContent = 'Hold the barcode inside the box';
+  await video.play();
+  scanTimer = setInterval(tick, detector ? 150 : 400);
+}
+function stopScan() {
+  clearInterval(scanTimer); scanTimer = null;
+  if (stream) stream.getTracks().forEach(t => t.stop());   // camera off as soon as it's not needed
+  stream = null; $('scan').hidden = true;
+}
+$('scanBtn').onclick = startScan;
+$('scanClose').onclick = stopScan;
+document.addEventListener('visibilitychange', () => { if (document.hidden && stream) stopScan(); });
+
+// ---------- import many photos (taken earlier): originals go to the PC's Import page for grouping ----------
+$('bulkBtn').onclick = () => $('fileBulk').click();
+$('fileBulk').onchange = async e => {
+  const fs = [...e.target.files]; e.target.value = '';
+  let done = 0, dup = 0, bad = 0;
+  const show = () => $('bulkStatus').textContent = `Sending ${done + dup + bad} / ${fs.length}…` + (dup ? ` (${dup} sent before)` : '');
+  show();
+  for (const f of fs) {
+    for (let tries = 0; ; tries++) {   // originals keep the time they were taken, which groups them into books
+      try {
+        const fd = new FormData(); fd.append('photo', f, f.name); fd.append('mtime', f.lastModified || '');
+        const r = await fetch('/api/import/upload', {method: 'POST', body: fd});
+        if (r.ok) { (await r.json()).dup ? dup++ : done++; } else bad++;
+        break;
+      } catch (err) { if (tries > 20) { bad++; break; } await new Promise(r => setTimeout(r, 3000)); }  // Wi-Fi hiccup: retry
+    }
+    show();
+  }
+  $('bulkStatus').textContent = `✓ ${done} photos sent` + (dup ? `, ${dup} were sent before` : '') + (bad ? `, ${bad} couldn't be read` : '') +
+    '. Now open Import on the PC to check the books.';
+  buzz(60);
+};
+
+// ---------- recent books ----------
+async function recent() {
+  try {
+    const [rows, st] = await Promise.all([api('/api/recent'), api('/api/stats')]);
+    showStats(st);
+    const sig = JSON.stringify(rows);
+    if (sig === recent._sig) return;          // nothing changed: don't redraw (no flicker)
+    recent._sig = sig;
+    $('shelfh').hidden = !rows.length;
+    $('recent').innerHTML = '';
+    for (const b of rows) {
+      const busy = b.status !== 'final' && b.status !== 'review';
+      const d = document.createElement('div');
+      d.className = 'card ' + (busy ? 'busy' : b.status);
+      d.innerHTML = `<div class="cv"><img alt="" loading="lazy"></div><span class="badge">${b.status === 'final' ? '✓' : b.status === 'review' ? '!' : '⋯'}</span>
+        <div class="ct"></div><div class="cp"></div><button class="add">+ photo</button>`;
+      const img = d.querySelector('img');
+      img.src = `/cover/${b.id}?s=${encodeURIComponent(b.status)}`;
+      img.onerror = () => { d.querySelector('.cv').textContent = b.title || ('Book ' + b.id); };
+      d.querySelector('.ct').textContent = b.title || (busy ? 'Reading…' : 'Book ' + b.id);
+      d.querySelector('.cp').textContent = b.problems[0] || '';
+      d.querySelector('.add').onclick = async () => {
+        try { book = await api(`/api/books/${b.id}/reopen`, {method:'POST'}); render(); toast('Add photos to book ' + b.id); window.scrollTo(0, 0); }
+        catch (e) { toast(e.message); }
+      };
+      $('recent').appendChild(d);
+    }
+  } catch (e) {}
+}
+
+let lastTotal = null;
+function showStats(st) {
+  const total = (st.final || 0) + (st.review || 0) + (st.queued || 0) + (st.processing || 0);
+  const set = (id, v) => { const el = $(id); if (el.textContent !== String(v)) { el.textContent = v; el.classList.remove('bump'); void el.offsetWidth; el.classList.add('bump'); } };
+  set('sTotal', total); set('sToday', st.today || 0);
+  const work = (st.queued || 0) + (st.processing || 0);
+  $('sWork').hidden = !work; $('sQueue').textContent = work;
+  if (lastTotal !== null && total > lastTotal && MILESTONES.some(m => lastTotal < m && total >= m)) {
+    confetti(); toast(`🎉 ${MILESTONES.filter(m => total >= m).pop()} books in your library!`);
+  }
+  lastTotal = total;
+}
+const MILESTONES = [10, 25, 50, 100, 150, 200, 300, 400, 500, 750, 1000];
+
+function confetti() {
+  const bits = ['📚', '✨', '🎉', '📖', '⭐'];
+  for (let i = 0; i < 26; i++) {
+    const c = document.createElement('span'); c.className = 'confetti'; c.textContent = bits[i % bits.length];
+    const a = Math.random() * Math.PI * 2, r = 120 + Math.random() * 160;
+    c.style.setProperty('--x', `${Math.cos(a) * r}px`); c.style.setProperty('--y', `${Math.sin(a) * r + 120}px`);
+    c.style.setProperty('--r', `${Math.random() * 720 - 360}deg`);
+    document.body.appendChild(c); setTimeout(() => c.remove(), 1400);
+  }
+}
+function celebrate(n) {
+  const s = $('saved'); s.textContent = `✓ Book ${n} saved`; s.classList.add('on'); buzz([30, 30, 60]);
+  setTimeout(() => s.classList.remove('on'), 900);
+}
+
+const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+$('a2hs').hidden = !!standalone;
+
+// Connection banner: say plainly when the PC can't be reached, and recover by itself when it can.
+let offline = false;
+async function ping() {
+  try { await api('/api/version'); if (offline) { offline = false; $('lost').hidden = true; load(); } }
+  catch (e) { if (!e.status) { offline = true; $('lost').hidden = false; } }
+}
+load().catch(() => { offline = true; $('lost').hidden = false; });
+recent(); setInterval(recent, 3000); setInterval(ping, 4000);
+if (new URLSearchParams(location.search).get('scan')) startScan();
+</script>
+</body>
+</html>
