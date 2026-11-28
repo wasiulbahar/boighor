@@ -42,7 +42,7 @@ BOOK_FIELDS = ["isbn13", "isbn10", "isbn_source", "title", "title_en", "subtitle
 PERSONAL_FIELDS = ["shelf", "rating", "review", "date_read", "tags", "location", "lent_to", "copies", "notes"]
 SYSTEM_FIELDS = ["status", "problems", "created_at", "updated_at", "edited",  # edited: fields the user changed
                  "attempts", "retry_at",  # offline retries
-                 "tg_chat", "tg_group", "tg_notified"]  # sent through Telegram: chat, album, result sent back
+                 "tg_chat", "tg_group", "tg_notified", "uid"]  # sent through Telegram: chat, album, result sent back
 # corners: detected/user book corners (JSON); crop: straightened file; crop_by: auto | user | off
 PHOTO_FIELDS = ["corners", "crop", "crop_by", "kind_by"]  # kind_by: 'user' when chosen on the PC
 KIND_NAME = {"cover": "cover", "details": "details", "barcode": "barcode"}
@@ -468,12 +468,19 @@ def photo(pid):
 @app.post("/photo/<int:pid>/rotate")
 def photo_rotate(pid):
     """Turn or mirror a photo for good: {"op": "left" | "right" | "flip"}. The book is then read again."""
-    from PIL import Image
-    p = q("SELECT * FROM photos WHERE id=?", (pid,), one=True) or abort(404)
-    op = {"left": Image.Transpose.ROTATE_90, "right": Image.Transpose.ROTATE_270,
-          "flip": Image.Transpose.FLIP_LEFT_RIGHT}.get((request.get_json(silent=True) or {}).get("op"))
-    if op is None:
+    q("SELECT 1 FROM photos WHERE id=?", (pid,), one=True) or abort(404)
+    if not rotate_photo(pid, (request.get_json(silent=True) or {}).get("op")):
         abort(400, "op must be left, right or flip")
+    return jsonify(ok=True)
+
+
+def rotate_photo(pid, op_name) -> bool:
+    from PIL import Image
+    p = q("SELECT * FROM photos WHERE id=?", (pid,), one=True)
+    op = {"left": Image.Transpose.ROTATE_90, "right": Image.Transpose.ROTATE_270,
+          "flip": Image.Transpose.FLIP_LEFT_RIGHT}.get(op_name)
+    if op is None or not p:
+        return False
     img = Image.open(PHOTOS / p["file"]).convert("RGB").transpose(op)
     name = f"{p['book_id']}/{uuid.uuid4().hex}.jpg"  # new name: no stale thumbnails anywhere
     img.save(PHOTOS / name, "JPEG", quality=92)
@@ -485,7 +492,7 @@ def photo_rotate(pid):
     if b and b["status"] != "capturing":
         run("UPDATE books SET status='queued', retry_at=?, updated_at=? WHERE id=?", (time.time() + 4, now(), p["book_id"]))
     sync_folder(p["book_id"])
-    return jsonify(ok=True)
+    return True
 
 
 @app.post("/photo/<int:pid>/kind")
@@ -805,14 +812,32 @@ TG_IDLE_CLOSE = 600   # loose photos: the book closes by itself after 10 quiet m
 KIND_WORDS = {"cover": "cover", "front": "cover", "প্রচ্ছদ": "cover", "কভার": "cover",
               "details": "details", "detail": "details", "imprint": "details", "info": "details", "তথ্য": "details",
               "barcode": "barcode", "isbn": "barcode", "বারকোড": "barcode"}
-TG_HELP = ("📚 Send photos of a book: cover, details page, barcode (any of them).\n"
-           "• Send them together as an album → that's one book.\n"
-           "• Or one by one, then tap ✅ Next book.\n"
-           "• Add a caption cover / details / barcode to say what a photo is (optional).\n"
-           "• For the sharpest photos, send them as a File.\n\n"
-           "Type any title, author or ISBN to search your catalog.\n"
-           "/last  latest books\n/stats  how many books\n/excel  the catalog as a spreadsheet\n/next  finish this book")
+TG_HELP = ("📚 Boighor bot\n\n"
+           "➕ Add a book: send its photos (cover, details page, barcode: any of them).\n"
+           "   • Together as an album = one book.\n"
+           "   • Or one by one, then tap ✅ Next book.\n"
+           "   • Optional caption: cover / details / barcode.\n"
+           "   • Sharpest results: send them as a File.\n\n"
+           "Each book comes back as a card with buttons: ✅ Looks right, ✏️ Fix, 🏷 Shelf & rating, "
+           "📷 Add photos, 🔄 Read again, 🖼 Turn cover, 🗑 Delete.\n\n"
+           "🔍 Type any title, author or ISBN to search. Tap a /b12-style number to open that book.\n"
+           "Buttons below: ⚠️ To check · 📚 Recent · 📊 Stats · 📤 Excel")
 TG_NEXT_BUTTON = {"inline_keyboard": [[{"text": "✅ Next book", "callback_data": "next"}]]}
+TG_MENU = {"keyboard": [[{"text": "⚠️ To check"}, {"text": "📚 Recent"}],
+                        [{"text": "🔍 Search"}, {"text": "📊 Stats"}],
+                        [{"text": "📤 Excel"}, {"text": "❓ Help"}]],
+           "resize_keyboard": True, "is_persistent": True,
+           "input_field_placeholder": "Send book photos, or type to search"}
+TG_MENU_WORDS = {"⚠️ To check": "/check", "📚 Recent": "/last", "🔍 Search": "/find", "📊 Stats": "/stats",
+                 "📤 Excel": "/excel", "❓ Help": "/help"}
+TG_COMMANDS = [("check", "Books that need a look"), ("last", "Latest books"), ("find", "Search: /find title"),
+               ("stats", "How many books"), ("excel", "Catalog as a spreadsheet"),
+               ("next", "Finish this book, start the next"), ("cancel", "Stop editing"), ("help", "How to use")]
+EDIT_FIELDS = [("title", "Title"), ("authors", "Author"), ("publisher", "Publisher"), ("year", "Year"),
+               ("edition", "Edition"), ("price", "Price"), ("isbn13", "ISBN"), ("title_en", "English title"),
+               ("authors_en", "English author"), ("translator", "Translator"), ("location", "Where it is"),
+               ("notes", "Notes")]
+FIELD_LABEL = dict(EDIT_FIELDS)
 
 
 class TgError(Exception):
@@ -898,16 +923,8 @@ def tg_next(chat, quiet=False):
 def tg_handle(u):
     if "my_chat_member" in u:  # added to / removed from the backup channel
         return tg_backup_chat_changed(u)
-    if "callback_query" in u:  # the ✅ Next book button
-        cq = u["callback_query"]
-        chat = cq["message"]["chat"]["id"]
-        try:
-            tg("answerCallbackQuery", callback_query_id=cq["id"])
-        except TgError:
-            pass
-        if str(chat) in tg_chats() and cq.get("data") == "next":
-            tg_next(chat)
-        return
+    if "callback_query" in u:  # a button on a card
+        return tg_callback(u["callback_query"])
     m = u.get("message")
     if not m:
         return
@@ -920,7 +937,7 @@ def tg_handle(u):
             chats[str(chat)] = (m.get("from") or {}).get("first_name") or str(chat)
             set_setting("telegram_chats", json.dumps(chats, ensure_ascii=False))
             set_setting("telegram_code", secrets.token_hex(5))  # each link works once
-            tg_send(chat, "✅ Linked to Boighor on your PC.\n\n" + TG_HELP)
+            tg_send(chat, "✅ Linked to Boighor on your PC.\n\n" + TG_HELP, reply_markup=TG_MENU)
             tg_find_backup(chat)
         else:
             tg_send(chat, "This is a private Boighor bot. To use it, open Boighor on the PC → Settings → Telegram "
@@ -933,43 +950,315 @@ def tg_handle(u):
         return tg_photo(chat, m, file_id)
     if doc:
         return tg_send(chat, "That file isn't a photo. Send a picture of the book.")
+    text = TG_MENU_WORDS.get(text, text)
+    pending = tg_pending().get(str(chat))
+    if pending and text and not text.startswith("/"):  # the answer to "Send the new Title..."
+        return tg_apply_edit(chat, pending, text)
     cmd, _, arg = text.partition(" ")
     cmd = cmd.split("@")[0].lower()
-    if cmd in ("/start", "/help", ""):
-        tg_send(chat, TG_HELP)
+    if cmd.startswith("/") and pending:
+        tg_set_pending(chat, None)  # any command ends an unfinished edit
+    book_cmd = re.fullmatch(r"/b(\d+)", cmd)
+    if book_cmd:
+        tg_send_card(chat, int(book_cmd.group(1)))
+    elif cmd in ("/start", "/help", ""):
+        tg_send(chat, TG_HELP, reply_markup=TG_MENU)
+    elif cmd == "/cancel":
+        tg_send(chat, "OK, nothing changed.", reply_markup=TG_MENU)
     elif cmd == "/next":
         tg_next(chat)
+    elif cmd == "/check":
+        rows = q("SELECT id FROM books WHERE status='review' ORDER BY id")
+        if rows:
+            tg_send_card(chat, rows[0]["id"], note=f"⚠️ {len(rows)} book{'s' * (len(rows) != 1)} to check. "
+                                                   "Here's the first:")
+        else:
+            n = q("SELECT COUNT(*) n FROM books WHERE status='final'", one=True)["n"]
+            tg_send(chat, f"🎉 Nothing to check. All {n} books are done.")
     elif cmd == "/last":
-        rows = q("SELECT * FROM books WHERE status IN ('review','final') ORDER BY id DESC LIMIT 8")
-        tg_send(chat, "\n".join(tg_line(r) for r in rows) or "No books yet.")
+        rows = q("SELECT * FROM books WHERE status NOT IN ('capturing') ORDER BY id DESC LIMIT 10")
+        tg_send(chat, ("📚 Latest books (tap a number to open):\n\n" + "\n".join(tg_line(r) for r in rows))
+                if rows else "No books yet. Send some photos to add the first one!")
     elif cmd == "/stats":
         c = {r["status"]: r["n"] for r in q("SELECT status, COUNT(*) n FROM books GROUP BY status")}
-        tg_send(chat, f"📚 {c.get('final', 0) + c.get('review', 0)} books in your catalog\n"
-                      f"⚠️ {c.get('review', 0)} to check on the PC\n"
-                      f"⏳ {c.get('queued', 0) + c.get('processing', 0)} being read")
+        today = datetime.now().strftime("%Y-%m-%d")
+        n_today = q("SELECT COUNT(*) n FROM books WHERE status<>'capturing' AND created_at>=?", (today,), one=True)["n"]
+        isbn = q("SELECT COUNT(*) n FROM books WHERE status IN ('review','final') AND IFNULL(isbn13,'')<>''",
+                 one=True)["n"]
+        shelves = {r["shelf"]: r["n"] for r in q("SELECT shelf, COUNT(*) n FROM books WHERE IFNULL(shelf,'')<>'' "
+                                                 "GROUP BY shelf")}
+        lines = [f"📚 {c.get('final', 0) + c.get('review', 0)} books in your catalog",
+                 f"✅ {c.get('final', 0)} done   ⚠️ {c.get('review', 0)} to check",
+                 f"⏳ {c.get('queued', 0) + c.get('processing', 0)} being read   🆕 {n_today} added today",
+                 f"🔢 {isbn} with an ISBN"]
+        if shelves:
+            lines.append("📖 " + "   ".join(f"{k}: {v}" for k, v in shelves.items()))
+        tg_send(chat, "\n".join(lines))
     elif cmd == "/excel":
         try:
-            tg("sendDocument", chat_id=chat, _timeout=120,
+            tg("sendDocument", chat_id=chat, _timeout=120, caption="📤 Your whole catalog",
                files={"document": (f"boighor-{datetime.now():%Y-%m-%d}.xlsx", excel_bytes())})
         except TgError as e:
             tg_send(chat, f"Couldn't send the spreadsheet: {e}")
     elif cmd.startswith("/") and cmd != "/find":
-        tg_send(chat, TG_HELP)
+        tg_send(chat, TG_HELP, reply_markup=TG_MENU)
     else:  # anything else: search
         words = (arg if cmd == "/find" else text).strip()
         if not words:
-            return tg_send(chat, "Type a title, author or ISBN to search.")
+            return tg_send(chat, "🔍 Type a title, author, publisher or ISBN.")
         like = f"%{pipeline.nfc(words)}%"
         rows = q("SELECT * FROM books WHERE status IN ('review','final') AND (title LIKE ? OR title_en LIKE ? OR "
-                 "authors LIKE ? OR authors_en LIKE ? OR publisher LIKE ? OR isbn13 LIKE ?) ORDER BY id LIMIT 15",
-                 [like] * 6)
-        tg_send(chat, "\n".join(tg_line(r) for r in rows) if rows else f"Nothing found for “{words}”.")
+                 "authors LIKE ? OR authors_en LIKE ? OR publisher LIKE ? OR isbn13 LIKE ? OR tags LIKE ?) "
+                 "ORDER BY id LIMIT 20", [like] * 7)
+        if len(rows) == 1:
+            tg_send_card(chat, rows[0]["id"])
+        elif rows:
+            tg_send(chat, f"🔍 {len(rows)} found for “{words}” (tap a number to open):\n\n"
+                    + "\n".join(tg_line(r) for r in rows))
+        else:
+            tg_send(chat, f"Nothing found for “{words}”.")
 
 
 def tg_line(b):
     who = b["authors"] or b["authors_en"]
-    return (f"#{b['id']} {b['title'] or b['title_en'] or 'Untitled'}" + (f" — {who}" if who else "")
-            + (f" ({b['year']})" if b["year"] else ""))
+    icon = {"review": " ⚠️", "queued": " ⏳", "processing": " ⏳"}.get(b["status"], "")
+    return (f"/b{b['id']}  {b['title'] or b['title_en'] or 'Untitled'}" + (f" — {who}" if who else "")
+            + (f" ({b['year']})" if b["year"] else "") + icon)
+
+
+# ----- book cards: one message per book, with buttons that act on it -----
+def tg_uid(bid):
+    """A book's lasting id for buttons (its number can change when earlier books are deleted)."""
+    r = q("SELECT uid FROM books WHERE id=?", (bid,), one=True)
+    if r and not r["uid"]:
+        run("UPDATE books SET uid=? WHERE id=? AND uid IS NULL", (secrets.token_hex(4), bid))
+        r = q("SELECT uid FROM books WHERE id=?", (bid,), one=True)
+    return r and r["uid"]
+
+
+def tg_card_text(b, note=""):
+    lines = [note, ""] if note else []
+    lines.append(f"📘 #{b['id']}  {b['title'] or b['title_en'] or 'Untitled'}")
+    who = b["authors"] or b["authors_en"]
+    if who:
+        lines.append(f"✍️ {who}")
+    if b["title_en"] and b["title"] and b["title_en"] != b["title"]:
+        lines.append("🔤 " + b["title_en"] + (f" — {b['authors_en']}" if b["authors_en"] else ""))
+    if b["translator"]:
+        lines.append(f"🌐 Translated by {b['translator']}")
+    pub = " · ".join(x for x in (b["publisher"], b["year"] or b["first_published"], b["edition"]) if x)
+    if pub:
+        lines.append(f"🏢 {pub}")
+    money = "   ".join(x for x in ((f"💰 {b['price']}" if b["price"] else ""),
+                                    (f"🔢 {b['isbn13']}" if b["isbn13"] else "")) if x)
+    if money:
+        lines.append(money)
+    mine = "   ".join(x for x in ((f"📖 {b['shelf']}" if b["shelf"] else ""),
+                                   ("⭐" * int(b["rating"]) if (b["rating"] or "").isdigit() else ""),
+                                   (f"📍 {b['location']}" if b["location"] else "")) if x)
+    if mine:
+        lines.append(mine)
+    if b["notes"]:
+        lines.append(f"📝 {b['notes']}")
+    lines.append("")
+    lines.append({"final": "✅ Done", "review": "⚠️ Needs a look", "queued": "⏳ Being read…",
+                  "processing": "⏳ Being read…", "capturing": "📷 Waiting for photos"}.get(b["status"], b["status"]))
+    if b["status"] == "review":
+        lines += [f"• {p}" for p in json.loads(b["problems"] or "[]")]
+    return "\n".join(lines)
+
+
+def tg_button(text, data):
+    return {"text": text, "callback_data": data}
+
+
+def tg_card_keys(b, view="main"):
+    u = tg_uid(b["id"])
+    if view == "edit":
+        btns = [tg_button(label, f"ef:{u}:{f}") for f, label in EDIT_FIELDS]
+        return {"inline_keyboard": [btns[i:i + 3] for i in range(0, len(btns), 3)] + [[tg_button("⬅ Back", f"bk:{u}")]]}
+    if view == "shelf":
+        return {"inline_keyboard": [
+            [tg_button(("● " if b["shelf"] == s else "") + s, f"sh:{u}:{s}") for s in ("Read", "Reading", "To read")],
+            [tg_button(f"{n}⭐", f"rt:{u}:{n}") for n in range(1, 6)],
+            [tg_button("✖ Clear", f"sh:{u}:"), tg_button("⬅ Back", f"bk:{u}")]]}
+    if view == "turn":
+        return {"inline_keyboard": [[tg_button("⟲ Left", f"tc:{u}:left"), tg_button("⟳ Right", f"tc:{u}:right"),
+                                     tg_button("⇋ Mirror", f"tc:{u}:flip")], [tg_button("⬅ Back", f"bk:{u}")]]}
+    if view == "delete":
+        return {"inline_keyboard": [[tg_button("🗑 Yes, delete it", f"dy:{u}"), tg_button("Cancel", f"bk:{u}")]]}
+    first = ([tg_button("✅ Looks right", f"ok:{u}"), tg_button("✏️ Fix", f"ed:{u}")] if b["status"] == "review"
+             else [tg_button("✏️ Edit", f"ed:{u}"), tg_button("🏷 Shelf & rating", f"sv:{u}")])
+    rows = [first, [tg_button("📷 Add photos", f"ad:{u}"), tg_button("🔄 Read again", f"rr:{u}")]]
+    last = [tg_button("🏷 Shelf & rating", f"sv:{u}")] if b["status"] == "review" else []
+    if tg_cover_photo(b["id"]):
+        last.append(tg_button("🖼 Turn cover", f"tv:{u}"))
+    last.append(tg_button("🗑 Delete", f"dl:{u}"))
+    rows.append(last)
+    return {"inline_keyboard": rows}
+
+
+def tg_cover_photo(bid):
+    return (q("SELECT * FROM photos WHERE book_id=? AND kind='cover' ORDER BY id LIMIT 1", (bid,), one=True)
+            or q("SELECT * FROM photos WHERE book_id=? AND IFNULL(kind,'')<>'barcode' ORDER BY id LIMIT 1",
+                 (bid,), one=True))
+
+
+def tg_cover_jpeg(bid):
+    p = tg_cover_photo(bid)
+    if not p:
+        return None
+    from PIL import Image
+    path = PHOTOS / (p["crop"] if p["crop"] and (PHOTOS / p["crop"]).exists() else p["file"])
+    img = Image.open(path).convert("RGB")
+    img.thumbnail((900, 900))
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=82)
+    return buf.getvalue()
+
+
+def tg_send_card(chat, bid, note=""):
+    b = q("SELECT * FROM books WHERE id=?", (bid,), one=True)
+    if not b:
+        return tg_send(chat, f"There's no book #{bid}. Tap 📚 Recent to see your books.")
+    text, keys = tg_card_text(b, note), tg_card_keys(b)
+    img = tg_cover_jpeg(bid)
+    if img:
+        return tg("sendPhoto", chat_id=chat, caption=text[:1024], reply_markup=keys, _timeout=60,
+                  files={"photo": ("cover.jpg", img)})
+    return tg("sendMessage", chat_id=chat, text=text[:4000], reply_markup=keys)
+
+
+def tg_edit_card(msg, bid, view="main", note=""):
+    """Redraw the card the button was pressed on (no new message)."""
+    b = q("SELECT * FROM books WHERE id=?", (bid,), one=True) if bid else None
+    text = tg_card_text(b, note) if b else (note or "🗑 This book was deleted.")
+    keys = tg_card_keys(b, view) if b else {"inline_keyboard": []}
+    where = {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"], "reply_markup": keys}
+    try:
+        if msg.get("photo"):
+            tg("editMessageCaption", caption=text[:1024], **where)
+        else:
+            tg("editMessageText", text=text[:4000], **where)
+    except TgError as e:
+        if e.network:
+            raise
+        if "not modified" not in str(e):
+            print(f"{now()} telegram card not updated: {e}")
+
+
+def tg_pending() -> dict:
+    return json.loads(get_settings().get("tg_pending") or "{}")
+
+
+def tg_set_pending(chat, value):
+    p = tg_pending()
+    if value:
+        p[str(chat)] = value
+    else:
+        p.pop(str(chat), None)
+    set_setting("tg_pending", json.dumps(p))
+
+
+def tg_apply_edit(chat, pending, text):
+    uid, field = pending
+    r = q("SELECT id FROM books WHERE uid=?", (uid,), one=True)
+    tg_set_pending(chat, None)
+    if not r:
+        return tg_send(chat, "That book isn't in your catalog any more.", reply_markup=TG_MENU)
+    save_book(r["id"], {field: "" if text == "-" else text})
+    tg_send(chat, f"✏️ {FIELD_LABEL.get(field, field)} saved.", reply_markup=TG_MENU)
+    tg_send_card(chat, r["id"])
+
+
+def tg_refresh_later(bid, chat):
+    """Book read again: send its new card to this chat when done."""
+    run("UPDATE books SET tg_chat=?, tg_notified=NULL WHERE id=?", (str(chat), bid))
+
+
+def tg_callback(cq):
+    msg, data = cq.get("message") or {}, cq.get("data") or ""
+    chat = (msg.get("chat") or {}).get("id")
+    toast = None
+    try:
+        if str(chat) not in tg_chats():
+            toast = "Not linked to this Boighor."
+        elif data == "next":
+            tg_next(chat)
+        else:
+            toast = tg_book_button(chat, msg, *(data.split(":", 2) + ["", ""])[:3])
+    finally:
+        try:
+            tg("answerCallbackQuery", callback_query_id=cq["id"], **({"text": toast} if toast else {}))
+        except TgError:
+            pass
+
+
+def tg_book_button(chat, msg, act, uid, extra):
+    r = q("SELECT * FROM books WHERE uid=?", (uid,), one=True)
+    if not r:
+        tg_edit_card(msg, None)
+        return "That book isn't in your catalog any more."
+    bid = r["id"]
+    busy = r["status"] in ("queued", "processing")
+    views = {"ed": "edit", "sv": "shelf", "tv": "turn", "dl": "delete", "bk": "main"}
+    if act in views:
+        tg_edit_card(msg, bid, views[act])
+    elif act == "ok":
+        save_book(bid, {}, finalise=True)
+        tg_edit_card(msg, bid)
+        nxt = (q("SELECT id FROM books WHERE status='review' AND id>? ORDER BY id LIMIT 1", (bid,), one=True)
+               or q("SELECT id FROM books WHERE status='review' ORDER BY id LIMIT 1", one=True))
+        left = q("SELECT COUNT(*) n FROM books WHERE status='review'", one=True)["n"]
+        if nxt:
+            tg_send_card(chat, nxt["id"], note=f"⚠️ Next to check ({left} left):")
+        else:
+            tg_send(chat, "🎉 All books checked!")
+        return "Done ✅"
+    elif act == "ef":
+        if extra not in FIELD_LABEL:
+            return None
+        tg_set_pending(chat, [uid, extra])
+        tg_send(chat, f"✏️ Send the new {FIELD_LABEL[extra]} for #{bid}.\nNow: {r[extra] or '(empty)'}\n\n"
+                      "Send - to clear it, or /cancel.",
+                reply_markup={"force_reply": True, "input_field_placeholder": FIELD_LABEL[extra]})
+    elif act == "sh":
+        save_book(bid, {"shelf": extra if extra in ("Read", "Reading", "To read") else "",
+                        **({} if extra else {"rating": ""})})
+        tg_edit_card(msg, bid)
+        return "Saved"
+    elif act == "rt" and extra.isdigit():
+        save_book(bid, {"rating": extra})
+        tg_edit_card(msg, bid)
+        return "⭐" * int(extra)
+    elif act in ("rr", "tc", "ad", "dy") and r["status"] == "processing":
+        return "It's being read right now. Try again in a moment."
+    elif act == "rr":
+        run("UPDATE books SET status='queued', updated_at=? WHERE id=?", (now(), bid))
+        tg_refresh_later(bid, chat)
+        tg_edit_card(msg, bid, note="🔄 Reading it again; I'll send the result.")
+        return "Reading again"
+    elif act == "tc":
+        p = tg_cover_photo(bid)
+        if p and rotate_photo(p["id"], extra):
+            if not busy and r["status"] != "capturing":
+                tg_refresh_later(bid, chat)
+            tg_edit_card(msg, bid, note="🖼 Turned. Reading it again; I'll send the updated book.")
+            return "Turned"
+    elif act == "ad":
+        tg_next(chat, quiet=True)  # finish any loose photos first
+        run("UPDATE books SET status='capturing', tg_chat=?, tg_group=NULL, tg_notified=NULL, updated_at=? "
+            "WHERE id=?", (str(chat), now(), bid))
+        if get_settings().get("current_book") == str(bid):
+            set_setting("current_book", "")
+        tg_send(chat, f"📷 Send more photos for #{bid} {r['title'] or ''}, then tap ✅ Done.",
+                reply_markup={"inline_keyboard": [[tg_button("✅ Done", "next")]]})
+    elif act == "dy":
+        title = r["title"] or "Untitled"
+        delete_book(bid)
+        tg_edit_card(msg, None, note=f"🗑 Deleted #{bid} {title}.")
+        return "Deleted"
+    return None
 
 
 def tg_photo(chat, m, file_id):
@@ -995,22 +1284,8 @@ def tg_photo(chat, m, file_id):
     run("UPDATE books SET updated_at=? WHERE id=?", (now(), bid))
     if not group:
         n = len(photos_of(bid))
-        tg_send(chat, f"📷 Photo {n} for book #{bid}. Send more, or tap Next book.", reply_markup=TG_NEXT_BUTTON)
-
-
-def tg_summary(b):
-    probs = json.loads(b["problems"] or "[]")
-    lines = [("✅ " if b["status"] == "final" else "⚠️ ") + tg_line(b)]
-    if b["title_en"] and b["title"] and b["title_en"] != b["title"]:
-        lines.append(b["title_en"] + (f" — {b['authors_en']}" if b["authors_en"] else ""))
-    extra = ", ".join(x for x in (b["publisher"], b["edition"], b["price"]) if x)
-    if extra:
-        lines.append(extra)
-    if b["isbn13"]:
-        lines.append("ISBN " + b["isbn13"])
-    if probs:
-        lines.append("\nCheck it on the PC: " + "; ".join(probs))
-    return "\n".join(lines)
+        tg_send(chat, f"📷 Photo {n} for book #{bid}. Send more, or tap ✅ Next book when this book is done.",
+                reply_markup=TG_NEXT_BUTTON)
 
 
 def tg_tick():
@@ -1022,18 +1297,8 @@ def tg_tick():
             tg_close(b["id"], b["tg_chat"])
     for b in q("SELECT * FROM books WHERE tg_chat IS NOT NULL AND tg_notified IS NULL AND status IN ('review','final')"):
         try:
-            cover = q("SELECT file, crop FROM photos WHERE book_id=? AND kind='cover' ORDER BY id LIMIT 1",
-                      (b["id"],), one=True)
-            if cover:
-                from PIL import Image
-                img = Image.open(PHOTOS / (cover["crop"] or cover["file"])).convert("RGB")
-                img.thumbnail((900, 900))
-                buf = io.BytesIO()
-                img.save(buf, "JPEG", quality=82)
-                tg("sendPhoto", chat_id=b["tg_chat"], caption=tg_summary(b)[:1000], _timeout=60,
-                   files={"photo": ("cover.jpg", buf.getvalue())})
-            else:
-                tg("sendMessage", chat_id=b["tg_chat"], text=tg_summary(b))
+            tg_send_card(b["tg_chat"], b["id"], note="📚 Here's what I found:" if b["status"] == "final"
+                         else "⚠️ Here's what I found. Please check it:")
         except TgError as e:
             if e.network:
                 continue  # no internet: tell them later
@@ -1044,11 +1309,18 @@ def tg_tick():
 
 
 def tg_poller():
+    menu_set = None
     while True:
         token = get_settings().get("telegram_token")
         if not token:
             time.sleep(3)
             continue
+        if menu_set != token:  # the "/" menu in Telegram
+            try:
+                tg("setMyCommands", token=token, commands=[{"command": c, "description": t} for c, t in TG_COMMANDS])
+                menu_set = token
+            except TgError:
+                pass
         try:
             ups = tg("getUpdates", token=token, offset=int(get_settings().get("telegram_offset") or 0),
                      timeout=25, allowed_updates=["message", "callback_query", "my_chat_member"], _timeout=40)
@@ -1402,24 +1674,10 @@ def book_page(bid):
                            review=request.args.get("review"))
 
 
-@app.post("/book/<int:bid>")
-def book_save(bid):
-    b = q("SELECT * FROM books WHERE id=?", (bid,), one=True) or abort(404)
-    action = request.form.get("action", "save")
-    if action == "delete":
-        for p in photos_of(bid):
-            for f in (p["file"], p["crop"]):
-                if f:
-                    (PHOTOS / f).unlink(missing_ok=True)
-        run("DELETE FROM photos WHERE book_id=?", (bid,))
-        run("DELETE FROM books WHERE id=?", (bid,))
-        sync_folder(bid)
-        compact_numbers()
-        return redirect(url_for("review_next", after=bid) if request.form.get("review") else url_for("catalog"))
-    if action == "reprocess":
-        run("UPDATE books SET status='queued', updated_at=? WHERE id=?", (now(), bid))
-        return redirect(url_for("book_page", bid=bid))
-    vals = {f: pipeline.nfc(request.form.get(f, "").strip()) for f in EDITABLE + PERSONAL_FIELDS if f in request.form}
+def save_book(bid, vals, finalise=False):
+    """User edits (from the PC or Telegram): remembered as 'edited' so re-reading never overwrites them."""
+    b = q("SELECT * FROM books WHERE id=?", (bid,), one=True)
+    vals = {k: pipeline.nfc((v or "").strip()) for k, v in vals.items()}
     if "isbn13" in vals:
         vals["isbn13"] = pipeline.clean_isbn(vals["isbn13"]) or vals["isbn13"]
         if len(vals["isbn13"]) == 13 and pipeline.isbn_ok(vals["isbn13"]):
@@ -1427,12 +1685,37 @@ def book_save(bid):
     edited = set(json.loads(b["edited"] or "[]")) | {k for k, v in vals.items() if v != (b[k] or "")}
     vals["edited"] = json.dumps(sorted(edited))
     status = b["status"]
-    if action in ("finalise", "finalise_next"):
+    if finalise:
         status = "final"
         vals["problems"] = "[]"
     sets = ", ".join(f"{k}=?" for k in vals)
     run(f"UPDATE books SET {sets}, status=?, updated_at=? WHERE id=?", (*vals.values(), status, now(), bid))
     sync_folder(bid)  # folder name follows the title
+
+
+def delete_book(bid):
+    for p in photos_of(bid):
+        for f in (p["file"], p["crop"]):
+            if f:
+                (PHOTOS / f).unlink(missing_ok=True)
+    run("DELETE FROM photos WHERE book_id=?", (bid,))
+    run("DELETE FROM books WHERE id=?", (bid,))
+    sync_folder(bid)
+    compact_numbers()
+
+
+@app.post("/book/<int:bid>")
+def book_save(bid):
+    q("SELECT 1 FROM books WHERE id=?", (bid,), one=True) or abort(404)
+    action = request.form.get("action", "save")
+    if action == "delete":
+        delete_book(bid)
+        return redirect(url_for("review_next", after=bid) if request.form.get("review") else url_for("catalog"))
+    if action == "reprocess":
+        run("UPDATE books SET status='queued', updated_at=? WHERE id=?", (now(), bid))
+        return redirect(url_for("book_page", bid=bid))
+    vals = {f: request.form.get(f, "") for f in EDITABLE + PERSONAL_FIELDS if f in request.form}
+    save_book(bid, vals, finalise=action in ("finalise", "finalise_next"))
     if action in ("finalise_next", "skip"):
         return redirect(url_for("review_next", after=bid))
     return redirect(url_for("book_page", bid=bid, review=request.form.get("review") or None, saved=1))

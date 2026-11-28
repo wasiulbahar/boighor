@@ -260,8 +260,69 @@ def main():
         assert A.q("SELECT status FROM books WHERE id=?", (loose,), one=True)["status"] == "queued"
         A.run("UPDATE books SET status='final' WHERE id=?", (loose,))
         # search, stats, excel
-        A.tg_handle(msg(777, text="97898445818"))
-        assert f"#{album['id']}" in sent[-1][1]["text"], sent[-1]
+        A.tg_handle(msg(777, text="97898445818"))  # search: both copies of the book listed
+        assert f"/b{album['id']}" in sent[-1][1]["text"], sent[-1]
+        A.tg_handle(msg(777, text=f"/b{album['id']}"))  # tap the number: the book's card
+        card = sent[-1]
+        assert card[0] == "sendPhoto" and f"#{album['id']}" in card[1]["caption"], card
+        uid = A.tg_uid(album["id"])
+        buttons = [b["callback_data"] for row in card[1]["reply_markup"]["inline_keyboard"] for b in row]
+        assert f"dl:{uid}" in buttons and f"ad:{uid}" in buttons and f"rr:{uid}" in buttons, buttons
+
+        def press(data, photo=True):
+            sent.clear()
+            A.tg_handle({"update_id": 3, "callback_query": {"id": "q", "data": data, "message": {
+                "chat": {"id": 777}, "message_id": 50, **({"photo": [{}]} if photo else {})}}})
+            return sent
+        # ✏️ Fix -> field buttons -> Title -> reply with the new title
+        assert press(f"ed:{uid}")[0][0] == "editMessageCaption"
+        press(f"ef:{uid}:title")
+        assert sent[0][1]["reply_markup"].get("force_reply")
+        sent.clear()
+        A.tg_handle(msg(777, text="ওমেগা পয়েন্ট (সংশোধিত)"))
+        b = A.q("SELECT title, edited FROM books WHERE id=?", (album["id"],), one=True)
+        assert b["title"] == "ওমেগা পয়েন্ট (সংশোধিত)" and "title" in b["edited"], "saved as the user's edit"
+        assert not A.tg_pending(), "edit finished"
+        # shelf + rating, then ✅ Looks right
+        press(f"sh:{uid}:Reading")
+        press(f"rt:{uid}:4")
+        b = A.q("SELECT shelf, rating FROM books WHERE id=?", (album["id"],), one=True)
+        assert (b["shelf"], b["rating"]) == ("Reading", "4")
+        assert "⭐⭐⭐⭐" in sent[0][1]["caption"]
+        A.run("UPDATE books SET status='review', problems='[\"x\"]' WHERE id=?", (album["id"],))
+        press(f"ok:{uid}")
+        assert A.q("SELECT status FROM books WHERE id=?", (album["id"],), one=True)["status"] == "final"
+        # 🖼 Turn cover: the photo turns and the book is read again, result to this chat
+        press(f"tc:{uid}:right")
+        assert A.q("SELECT status, tg_notified FROM books WHERE id=?", (album["id"],), one=True)["status"] == "queued"
+        A.run("UPDATE books SET status='final' WHERE id=?", (album["id"],))
+        # 📷 Add photos: the book reopens in this chat; ✅ Done closes it again
+        press(f"ad:{uid}")
+        assert A.tg_open_book(777) == album["id"]
+        press("next", photo=False)
+        assert A.q("SELECT status FROM books WHERE id=?", (album["id"],), one=True)["status"] == "queued"
+        A.run("UPDATE books SET status='final' WHERE id=?", (album["id"],))
+        # menu buttons, /b12 links, /check
+        A.tg_handle(msg(777, text="📚 Recent"))
+        assert f"/b{album['id']}" in sent[-1][1]["text"]
+        A.tg_handle(msg(777, text=f"/b{album['id']}"))
+        assert sent[-1][0] == "sendPhoto"
+        A.tg_handle(msg(777, text="⚠️ To check"))
+        assert "to check" in (sent[-1][1].get("caption") or sent[-1][1].get("text"))
+        # 🗑 Delete asks first; a card for a later book keeps working after numbers shift
+        later = A.q("SELECT id FROM books WHERE status='final' AND id>? ORDER BY id LIMIT 1", (album["id"],), one=True)
+        if later:
+            later_uid, later_title = A.tg_uid(later["id"]), A.q("SELECT title FROM books WHERE id=?", (later["id"],), one=True)["title"]
+        press(f"dl:{uid}")
+        assert A.q("SELECT 1 FROM books WHERE id=?", (album["id"],), one=True), "not deleted before Yes"
+        press(f"dy:{uid}")
+        assert not A.q("SELECT 1 FROM books WHERE uid=?", (uid,), one=True)
+        if later:
+            press(f"sh:{later_uid}:Read")
+            r = A.q("SELECT id, title, shelf FROM books WHERE uid=?", (later_uid,), one=True)
+            assert r["title"] == later_title and r["shelf"] == "Read", "right book after renumbering"
+        press(f"ok:{uid}")
+        assert "isn't in your catalog" in [s for s in sent if s[0] == "answerCallbackQuery"][-1][1].get("text", "")
         A.tg_handle(msg(777, text="/stats"))
         assert "books in your catalog" in sent[-1][1]["text"]
         A.tg_handle(msg(777, text="/excel"))
