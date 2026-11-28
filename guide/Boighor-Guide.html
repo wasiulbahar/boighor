@@ -112,6 +112,29 @@ If Gemini is busy, Boighor retries by itself.</p></div>
 <div class="en"><p>Photos: <code>Pictures\Boighor\0001 - Title\</code>. Catalog: <code>%LOCALAPPDATA%\Boighor</code>
 (deleting the exe doesn't delete it).</p></div>
 
+<h2>৬ক. Telegram দিয়ে ছবি পাঠানো (ঐচ্ছিক)</h2>
+<p>একই Wi-Fi লাগে না — মোবাইল ডেটাতেও চলে। শুধু কম্পিউটারে বইঘর চালু থাকতে হবে (কম্পিউটার বন্ধ থাকলে Telegram এক দিন পর্যন্ত ছবি রেখে দেয়)।</p>
+<ol>
+  <li>Telegram-এ <b>@BotFather</b> খুলে <code>/newbot</code> পাঠান। যেকোনো নাম দিন, তারপর <code>bot</code> দিয়ে শেষ হওয়া একটা username।</li>
+  <li>BotFather একটা token দেবে (<code>123456:ABC…</code>)। বইঘরে <b>Settings → Telegram</b>-এ পেস্ট করে <b>Save</b>।</li>
+  <li>সেখানে যে QR কোড আসবে, ফোনের ক্যামেরায় স্ক্যান করে Telegram-এ <b>Start</b> চাপুন।</li>
+  <li>একটা বইয়ের ছবিগুলো একসাথে (album) পাঠান = একটা বই। বা একটা একটা করে পাঠিয়ে <b>✅ Next book</b>। বইঘর পড়ে ফল জানিয়ে দেবে।</li>
+  <li>বইয়ের নাম, লেখক বা ISBN লিখে পাঠালে খুঁজে দেবে। <code>/excel</code> পাঠালে পুরো ক্যাটালগ।</li>
+</ol>
+<div class="en"><p><b>Telegram (optional).</b> No shared Wi-Fi needed; works on mobile data while Boighor runs on the PC (Telegram keeps
+photos for a day if the PC is off). In Telegram open <b>@BotFather</b>, send <code>/newbot</code>, pick a name and a username ending in
+<code>bot</code>. Paste the token in <b>Settings → Telegram</b>, scan the QR code shown there and tap <b>Start</b>. Send a book's photos as
+an album (= one book), or one by one then <b>✅ Next book</b>; the bot replies with what it found. Type a title, author or ISBN to search;
+<code>/excel</code> sends the catalog.</p></div>
+
+<h2>৬খ. ক্লাউড ব্যাকআপ (ঐচ্ছিক)</h2>
+<p><b>Settings → Cloud backup</b>-এ এমন একটা ফোল্ডার দিন যেটা Google Drive বা OneDrive সিংক করে (যেমন <code>G:\My Drive</code>)।
+বইঘর সেখানে পুরো লাইব্রেরি, ছবি আর <code>Boighor catalog.xlsx</code> রেখে দেয় — ফোন থেকেও Excel ফাইলটা দেখা যায়।
+নতুন কম্পিউটারে বইঘর বসিয়ে একই ফোল্ডার দিন, তারপর <b>Restore from this backup</b>।</p>
+<div class="en"><p><b>Cloud backup (optional).</b> In <b>Settings → Cloud backup</b> choose a folder Google Drive or OneDrive syncs
+(e.g. <code>G:\My Drive</code>). Boighor keeps the whole library, photos and <code>Boighor catalog.xlsx</code> there (open it from your
+phone too). On a new PC: install Boighor, pick the same folder, click <b>Restore from this backup</b>.</p></div>
+
 <h2>৭. নতুন সংস্করণ (আপডেট) ও আনইনস্টল</h2>
 <p>নতুন <code>Boighor-Setup</code> পেলে শুধু সেটা চালিয়ে <b>Next → Install</b> চাপুন। পুরনো বইঘর নিজেই বন্ধ হয়ে নতুনটা বসবে।
 আপনার সব বই, ছবি ও Settings অক্ষত থাকবে (আপডেটের আগে নিজে থেকেই ব্যাকআপ নেয়)।</p>

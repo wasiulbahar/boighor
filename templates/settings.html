@@ -34,6 +34,48 @@
     <label class="sm" for="m">Model</label>
     <input id="m" name="gemini_model" value="{{ s.gemini_model }}">
   </fieldset>
+  <fieldset id="telegram"><legend>Telegram (send photos from anywhere)</legend>
+    <p class="muted" style="margin-top:0">Send book photos to your own Telegram bot, over Wi-Fi or mobile data; the phone doesn't need to be on the PC's network.
+      The bot replies with what it found, and you can search your catalog from Telegram. Boighor only needs to be running on the PC (in the tray); Telegram holds photos for a day if the PC is off.</p>
+    {% if s.telegram_bot %}
+      <div class="row"><span>Bot: <b>@{{ s.telegram_bot }}</b> ✓</span>
+        <button class="btn danger" name="action" value="remove_bot" onclick="return confirm('Remove the Telegram bot from Boighor?')">Remove bot</button></div>
+      <div class="row" style="margin-top:12px; align-items:flex-start">
+        <img src="/qr.png?for=telegram&v={{ s.telegram_code }}" alt="Telegram link QR code" width="150" height="150" style="border-radius:8px; image-rendering:pixelated">
+        <div><b>Link your phone:</b> scan this with the phone camera (or open <a href="{{ tg_link }}" target="_blank">{{ tg_link }}</a>), then tap <b>Start</b> in Telegram.
+          <br><span class="muted">Each code links one Telegram account; a new code appears after that. Only linked accounts can use your bot.</span></div>
+      </div>
+      {% if tg_chats %}<label class="sm">Linked accounts</label>
+        {% for id, name in tg_chats.items() %}<div class="row">{{ name }}
+          <button class="btn" name="action" value="tg_unlink:{{ id }}">Remove</button></div>{% endfor %}{% endif %}
+      <label class="sm" for="tt">Replace bot token</label>
+    {% else %}
+      <ol class="muted" style="margin:0 0 4px; padding-left:20px">
+        <li>In Telegram, open <b>@BotFather</b> and send <code>/newbot</code>.</li>
+        <li>Choose any name, then a username ending in <code>bot</code> (e.g. <code>myboighor_bot</code>).</li>
+        <li>BotFather replies with a token like <code>123456:ABC…</code>. Paste it here and click Save.</li></ol>
+      <label class="sm" for="tt">Bot token</label>
+    {% endif %}
+    <input id="tt" name="telegram_token" type="password" autocomplete="off" placeholder="123456789:AA…">
+  </fieldset>
+
+  <fieldset><legend>Cloud backup (optional)</legend>
+    <p class="muted" style="margin-top:0">Choose a folder that Google Drive, OneDrive or Dropbox syncs. Boighor keeps a full copy of your library there
+      (books, photos and a <code>Boighor catalog.xlsx</code> you can open on your phone) and updates it a couple of minutes after changes.
+      On a new PC, pick the same folder and click Restore.</p>
+    <label class="sm" for="bf">Folder</label>
+    <input id="bf" name="backup_folder" value="{{ s.backup_folder or '' }}" placeholder="e.g. G:\My Drive  or  C:\Users\you\OneDrive">
+    {% if guesses %}<div class="muted" style="font-size:13px; margin-top:6px">Found on this PC:
+      {% for g in guesses %}<a href="#" onclick="bf.value=this.textContent; return false">{{ g }}</a>{{ ', ' if not loop.last }}{% endfor %}</div>{% endif %}
+    {% if s.backup_folder %}
+      <div class="row" style="margin-top:10px">
+        <button class="btn" type="button" onclick="backupNow(this)">Back up now</button>
+        {% if can_restore %}<button class="btn" name="action" value="restore">Restore from this backup</button>{% endif %}
+        <span class="muted" style="font-size:13px">{% if s.backup_error %}⚠ {{ s.backup_error }}{% elif s.backup_last %}Last backup {{ s.backup_last.replace('T', ' ')[:16] }}{% endif %}</span>
+      </div>
+    {% endif %}
+  </fieldset>
+
   <fieldset><legend>Photos folder</legend>
     <p class="muted" style="margin-top:0">Every photo you take is also kept here, one folder per book
       (e.g. <code>0001 - Prisoners of Geography\cover.jpg</code>, plus <code>cover (straightened).jpg</code> when cropped).
@@ -54,6 +96,11 @@ async function testKey(btn) {
   btn.textContent = 'Testing…';
   const r = await (await fetch('/settings/test-key', {method:'POST'})).json();
   btn.textContent = r.ok ? '✓ Works' : '✕ ' + r.message;
+}
+async function backupNow(btn) {
+  btn.textContent = 'Backing up…';
+  const r = await (await fetch('/settings/backup-now', {method:'POST'})).json();
+  btn.textContent = (r.ok ? '✓ ' : '✕ ') + r.message;
 }
 </script>
 {% endblock %}

@@ -6,6 +6,7 @@ so replacing Boighor.exe with a newer version keeps the library intact.
 import io
 import json
 import os
+import secrets
 import shutil
 import socket
 import sqlite3
@@ -23,7 +24,7 @@ from flask import Flask, abort, jsonify, redirect, render_template, request, sen
 
 import pipeline
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 PORT = 5000          # PC browser (http://127.0.0.1:5000)
 PHONE_PORT = 5443    # phone (https: browsers only allow the live camera on secure pages)
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
@@ -39,7 +40,8 @@ BOOK_FIELDS = ["isbn13", "isbn10", "isbn_source", "title", "title_en", "subtitle
                "duplicate_of"]
 PERSONAL_FIELDS = ["shelf", "rating", "review", "date_read", "tags", "location", "lent_to", "copies", "notes"]
 SYSTEM_FIELDS = ["status", "problems", "created_at", "updated_at", "edited",  # edited: fields the user changed
-                 "attempts", "retry_at"]  # offline retries
+                 "attempts", "retry_at",  # offline retries
+                 "tg_chat", "tg_group", "tg_notified"]  # sent through Telegram: chat, album, result sent back
 # corners: detected/user book corners (JSON); crop: straightened file; crop_by: auto | user | off
 PHOTO_FIELDS = ["corners", "crop", "crop_by", "kind_by"]  # kind_by: 'user' when chosen on the PC
 KIND_NAME = {"cover": "cover", "details": "details", "barcode": "barcode"}
@@ -546,7 +548,10 @@ def qr_png():
     import zxingcpp
     import numpy as np
     from PIL import Image
-    img = zxingcpp.write_barcode_to_image(zxingcpp.create_barcode(phone_url(), zxingcpp.BarcodeFormat.QRCode), scale=8)
+    text = tg_link() if request.args.get("for") == "telegram" else phone_url()
+    if not text:
+        abort(404)
+    img = zxingcpp.write_barcode_to_image(zxingcpp.create_barcode(text, zxingcpp.BarcodeFormat.QRCode), scale=8)
     buf = io.BytesIO()
     Image.fromarray(np.array(img)).save(buf, "PNG")
     buf.seek(0)
@@ -771,6 +776,383 @@ def api_import_clear():
     return jsonify(ok=True)
 
 
+# ---------------- Telegram bot (each user's own bot: token from @BotFather, pasted in Settings) ----------------
+# The PC asks Telegram for new messages (long polling): no server, no open ports, works over mobile data.
+# An album = one book. Loose photos collect into one book until "Next book" (or 10 quiet minutes).
+TG_API = "https://api.telegram.org"
+TG_ALBUM_WAIT = 5     # seconds after an album's last photo before it's read
+TG_IDLE_CLOSE = 600   # loose photos: the book closes by itself after 10 quiet minutes
+KIND_WORDS = {"cover": "cover", "front": "cover", "প্রচ্ছদ": "cover", "কভার": "cover",
+              "details": "details", "detail": "details", "imprint": "details", "info": "details", "তথ্য": "details",
+              "barcode": "barcode", "isbn": "barcode", "বারকোড": "barcode"}
+TG_HELP = ("📚 Send photos of a book: cover, details page, barcode (any of them).\n"
+           "• Send them together as an album → that's one book.\n"
+           "• Or one by one, then tap ✅ Next book.\n"
+           "• Add a caption cover / details / barcode to say what a photo is (optional).\n"
+           "• For the sharpest photos, send them as a File.\n\n"
+           "Type any title, author or ISBN to search your catalog.\n"
+           "/last  latest books\n/stats  how many books\n/excel  the catalog as a spreadsheet\n/next  finish this book")
+TG_NEXT_BUTTON = {"inline_keyboard": [[{"text": "✅ Next book", "callback_data": "next"}]]}
+
+
+class TgError(Exception):
+    def __init__(self, msg, network=False):
+        super().__init__(msg)
+        self.network = network  # no internet: try the same message again later
+
+
+def tg(method, token=None, files=None, _timeout=30, **params):
+    """Call the Telegram Bot API. Errors never include the URL (it contains the bot token)."""
+    token = token or get_settings().get("telegram_token")
+    if not token:
+        raise TgError("No bot token")
+    try:
+        if files:
+            data = {k: json.dumps(v) if isinstance(v, (dict, list)) else v for k, v in params.items()}
+            r = requests.post(f"{TG_API}/bot{token}/{method}", data=data, files=files, timeout=_timeout)
+        else:
+            r = requests.post(f"{TG_API}/bot{token}/{method}", json=params, timeout=_timeout)
+        j = r.json()
+    except requests.RequestException as e:
+        raise TgError(e.__class__.__name__, network=True) from None
+    except ValueError:
+        raise TgError("Telegram sent a bad reply", network=True) from None
+    if not j.get("ok"):
+        raise TgError(j.get("description") or "Telegram error", network=r.status_code in (429, 500, 502, 503, 504))
+    return j["result"]
+
+
+def tg_send(chat, text, **kw):
+    """Best effort: a lost reply never loses a photo."""
+    try:
+        return tg("sendMessage", chat_id=chat, text=text[:4000], **kw)
+    except TgError as e:
+        print(f"{now()} telegram reply failed: {e}")
+
+
+def tg_download(file_id) -> bytes:
+    token = get_settings().get("telegram_token")
+    path = tg("getFile", file_id=file_id)["file_path"]
+    try:
+        r = requests.get(f"{TG_API}/file/bot{token}/{path}", timeout=90)
+        r.raise_for_status()
+        return r.content
+    except requests.RequestException as e:
+        raise TgError(e.__class__.__name__, network=True) from None
+
+
+def tg_chats() -> dict:
+    return json.loads(get_settings().get("telegram_chats") or "{}")
+
+
+def tg_link():
+    s = get_settings()
+    return f"https://t.me/{s['telegram_bot']}?start={s['telegram_code']}" if s.get("telegram_bot") else ""
+
+
+def tg_open_book(chat):
+    r = q("SELECT id FROM books WHERE status='capturing' AND tg_chat=? AND tg_group IS NULL ORDER BY id LIMIT 1",
+          (str(chat),), one=True)
+    return r["id"] if r else None
+
+
+def tg_new_book(chat, group=None):
+    return run("INSERT INTO books (status, created_at, updated_at, tg_chat, tg_group) VALUES ('capturing', ?, ?, ?, ?)",
+               (now(), now(), str(chat), group))
+
+
+def tg_close(bid, chat):
+    n = len(photos_of(bid))
+    run("UPDATE books SET status='queued', updated_at=? WHERE id=? AND status='capturing'", (now(), bid))
+    tg_send(chat, f"📚 Book #{bid}: {n} photo{'s' * (n != 1)}. Reading it now; I'll tell you what I find.")
+
+
+def tg_next(chat, quiet=False):
+    bid = tg_open_book(chat)
+    if bid and photos_of(bid):
+        tg_close(bid, chat)
+    elif not quiet:
+        tg_send(chat, "No photos yet. Send the cover, details page or barcode of a book.")
+
+
+def tg_handle(u):
+    if "callback_query" in u:  # the ✅ Next book button
+        cq = u["callback_query"]
+        chat = cq["message"]["chat"]["id"]
+        try:
+            tg("answerCallbackQuery", callback_query_id=cq["id"])
+        except TgError:
+            pass
+        if str(chat) in tg_chats() and cq.get("data") == "next":
+            tg_next(chat)
+        return
+    m = u.get("message")
+    if not m:
+        return
+    chat = m["chat"]["id"]
+    text = (m.get("text") or "").strip()
+    if str(chat) not in tg_chats():  # linking: the code from Settings (QR / link opens "/start <code>")
+        code = get_settings().get("telegram_code")
+        if code and text and text.split()[-1] == code:
+            chats = tg_chats()
+            chats[str(chat)] = (m.get("from") or {}).get("first_name") or str(chat)
+            set_setting("telegram_chats", json.dumps(chats, ensure_ascii=False))
+            set_setting("telegram_code", secrets.token_hex(5))  # each link works once
+            tg_send(chat, "✅ Linked to Boighor on your PC.\n\n" + TG_HELP)
+        else:
+            tg_send(chat, "This is a private Boighor bot. To use it, open Boighor on the PC → Settings → Telegram "
+                          "and scan the code there.")
+        return
+    doc = m.get("document") or {}
+    file_id = (m["photo"][-1]["file_id"] if m.get("photo")
+               else doc.get("file_id") if (doc.get("mime_type") or "").startswith("image/") else None)
+    if file_id:
+        return tg_photo(chat, m, file_id)
+    if doc:
+        return tg_send(chat, "That file isn't a photo. Send a picture of the book.")
+    cmd, _, arg = text.partition(" ")
+    cmd = cmd.split("@")[0].lower()
+    if cmd in ("/start", "/help", ""):
+        tg_send(chat, TG_HELP)
+    elif cmd == "/next":
+        tg_next(chat)
+    elif cmd == "/last":
+        rows = q("SELECT * FROM books WHERE status IN ('review','final') ORDER BY id DESC LIMIT 8")
+        tg_send(chat, "\n".join(tg_line(r) for r in rows) or "No books yet.")
+    elif cmd == "/stats":
+        c = {r["status"]: r["n"] for r in q("SELECT status, COUNT(*) n FROM books GROUP BY status")}
+        tg_send(chat, f"📚 {c.get('final', 0) + c.get('review', 0)} books in your catalog\n"
+                      f"⚠️ {c.get('review', 0)} to check on the PC\n"
+                      f"⏳ {c.get('queued', 0) + c.get('processing', 0)} being read")
+    elif cmd == "/excel":
+        try:
+            tg("sendDocument", chat_id=chat, _timeout=120,
+               files={"document": (f"boighor-{datetime.now():%Y-%m-%d}.xlsx", excel_bytes())})
+        except TgError as e:
+            tg_send(chat, f"Couldn't send the spreadsheet: {e}")
+    elif cmd.startswith("/") and cmd != "/find":
+        tg_send(chat, TG_HELP)
+    else:  # anything else: search
+        words = (arg if cmd == "/find" else text).strip()
+        if not words:
+            return tg_send(chat, "Type a title, author or ISBN to search.")
+        like = f"%{pipeline.nfc(words)}%"
+        rows = q("SELECT * FROM books WHERE status IN ('review','final') AND (title LIKE ? OR title_en LIKE ? OR "
+                 "authors LIKE ? OR authors_en LIKE ? OR publisher LIKE ? OR isbn13 LIKE ?) ORDER BY id LIMIT 15",
+                 [like] * 6)
+        tg_send(chat, "\n".join(tg_line(r) for r in rows) if rows else f"Nothing found for “{words}”.")
+
+
+def tg_line(b):
+    who = b["authors"] or b["authors_en"]
+    return (f"#{b['id']} {b['title'] or b['title_en'] or 'Untitled'}" + (f" — {who}" if who else "")
+            + (f" ({b['year']})" if b["year"] else ""))
+
+
+def tg_photo(chat, m, file_id):
+    group = m.get("media_group_id")
+    if group:
+        r = q("SELECT id FROM books WHERE tg_group=? AND tg_chat=?", (group, str(chat)), one=True)
+        if r:
+            bid = r["id"]
+        else:
+            tg_next(chat, quiet=True)  # an album is a book of its own: finish loose photos first
+            bid = tg_new_book(chat, group)
+    else:
+        bid = tg_open_book(chat) or tg_new_book(chat)
+    data = tg_download(file_id)  # no internet: raises, and the same message is tried again later
+    try:
+        name = save_photo(io.BytesIO(data), bid)
+    except Exception:
+        return tg_send(chat, "I couldn't open that picture. Try sending it again.")
+    words = (m.get("caption") or "").strip().lower().split()
+    kind = KIND_WORDS.get(words[0]) if words else None
+    run("INSERT INTO photos (book_id, file, kind, kind_by, created_at) VALUES (?, ?, ?, ?, ?)",
+        (bid, name, kind, "user" if kind else None, now()))
+    run("UPDATE books SET updated_at=? WHERE id=?", (now(), bid))
+    if not group:
+        n = len(photos_of(bid))
+        tg_send(chat, f"📷 Photo {n} for book #{bid}. Send more, or tap Next book.", reply_markup=TG_NEXT_BUTTON)
+
+
+def tg_summary(b):
+    probs = json.loads(b["problems"] or "[]")
+    lines = [("✅ " if b["status"] == "final" else "⚠️ ") + tg_line(b)]
+    if b["title_en"] and b["title"] and b["title_en"] != b["title"]:
+        lines.append(b["title_en"] + (f" — {b['authors_en']}" if b["authors_en"] else ""))
+    extra = ", ".join(x for x in (b["publisher"], b["edition"], b["price"]) if x)
+    if extra:
+        lines.append(extra)
+    if b["isbn13"]:
+        lines.append("ISBN " + b["isbn13"])
+    if probs:
+        lines.append("\nCheck it on the PC: " + "; ".join(probs))
+    return "\n".join(lines)
+
+
+def tg_tick():
+    """Close finished albums / idle books, and send each read book's result back to its chat."""
+    t = time.time()
+    for b in q("SELECT id, tg_chat, tg_group, updated_at FROM books WHERE status='capturing' AND tg_chat IS NOT NULL"):
+        wait = TG_ALBUM_WAIT if b["tg_group"] else TG_IDLE_CLOSE
+        if photos_of(b["id"]) and t - datetime.fromisoformat(b["updated_at"]).timestamp() >= wait:
+            tg_close(b["id"], b["tg_chat"])
+    for b in q("SELECT * FROM books WHERE tg_chat IS NOT NULL AND tg_notified IS NULL AND status IN ('review','final')"):
+        try:
+            cover = q("SELECT file, crop FROM photos WHERE book_id=? AND kind='cover' ORDER BY id LIMIT 1",
+                      (b["id"],), one=True)
+            if cover:
+                from PIL import Image
+                img = Image.open(PHOTOS / (cover["crop"] or cover["file"])).convert("RGB")
+                img.thumbnail((900, 900))
+                buf = io.BytesIO()
+                img.save(buf, "JPEG", quality=82)
+                tg("sendPhoto", chat_id=b["tg_chat"], caption=tg_summary(b)[:1000], _timeout=60,
+                   files={"photo": ("cover.jpg", buf.getvalue())})
+            else:
+                tg("sendMessage", chat_id=b["tg_chat"], text=tg_summary(b))
+        except TgError as e:
+            if e.network:
+                continue  # no internet: tell them later
+            print(f"{now()} telegram result not sent: {e}")
+        except Exception:
+            traceback.print_exc()
+        run("UPDATE books SET tg_notified='1' WHERE id=?", (b["id"],))
+
+
+def tg_poller():
+    while True:
+        token = get_settings().get("telegram_token")
+        if not token:
+            time.sleep(3)
+            continue
+        try:
+            ups = tg("getUpdates", token=token, offset=int(get_settings().get("telegram_offset") or 0),
+                     timeout=25, allowed_updates=["message", "callback_query"], _timeout=40)
+        except TgError as e:
+            print(f"{now()} telegram: {e}")
+            time.sleep(10)
+            continue
+        for u in ups:
+            if get_settings().get("telegram_token") != token:
+                break  # bot changed or removed meanwhile
+            try:
+                tg_handle(u)
+            except TgError as e:
+                if e.network:
+                    time.sleep(10)
+                    break  # same message again, once the internet is back
+                print(f"{now()} telegram: {e}")
+            except Exception:
+                traceback.print_exc()
+            set_setting("telegram_offset", str(u["update_id"] + 1))
+
+
+def tg_ticker():
+    while True:
+        time.sleep(2)
+        try:
+            if get_settings().get("telegram_token"):
+                tg_tick()
+        except Exception:
+            traceback.print_exc()
+
+
+# ---------------- cloud backup (a folder Google Drive / OneDrive syncs) ----------------
+BACKUP_NAME = "Boighor backup"
+
+
+def cloud_guesses():
+    """Folders that are probably synced to the cloud on this PC."""
+    home = Path.home()
+    found = [p for p in (home / "OneDrive", home / "Google Drive", home / "Dropbox") if p.is_dir()]
+    found += [p for p in home.glob("OneDrive - *") if p.is_dir()]
+    found += [Path(f"{d}:/My Drive") for d in "DEFGHIJ" if Path(f"{d}:/My Drive").is_dir()]  # Google Drive app
+    return [str(p) for p in found]
+
+
+BACKUP_LOCK = threading.Lock()
+
+
+def backup_now(force=False):
+    """Mirror library + photos + a spreadsheet into <backup folder>/Boighor backup. Returns an error or None."""
+    with BACKUP_LOCK:  # saving the folder, the timer and "Back up now" can overlap
+        return _backup(force)
+
+
+def _backup(force):
+    s = get_settings()
+    if not s.get("backup_folder"):
+        return None
+    dest = Path(s["backup_folder"]) / BACKUP_NAME
+    try:
+        (dest / "photos").mkdir(parents=True, exist_ok=True)
+        have = {p.relative_to(PHOTOS).as_posix() for p in PHOTOS.rglob("*") if p.is_file()}
+        there = {p.relative_to(dest / "photos").as_posix() for p in (dest / "photos").rglob("*") if p.is_file()}
+        for f in sorted(have - there):  # photo names never change (a turned photo gets a new name)
+            (dest / "photos" / f).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(PHOTOS / f, dest / "photos" / f)
+        for f in there - have:
+            (dest / "photos" / f).unlink(missing_ok=True)
+        sig = json.dumps([tuple(q("SELECT COUNT(*), MAX(updated_at) FROM books", one=True)),
+                          tuple(q("SELECT COUNT(*), MAX(id) FROM photos", one=True)), len(have)])
+        if force or sig != s.get("backup_sig") or not (dest / "library.db").exists():
+            tmp = dest / "library.db.part"
+            src, dst = con(), sqlite3.connect(tmp)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+            os.replace(tmp, dest / "library.db")  # the sync app never sees a half-written file
+            (dest / "Boighor catalog.xlsx.part").write_bytes(excel_bytes())
+            os.replace(dest / "Boighor catalog.xlsx.part", dest / "Boighor catalog.xlsx")
+            set_setting("backup_sig", sig)
+        set_setting("backup_last", now())
+        set_setting("backup_error", "")
+        return None
+    except Exception as e:
+        traceback.print_exc()
+        why = f"{e.__class__.__name__}: {e}"
+        set_setting("backup_error", why)
+        return why
+
+
+def backup_loop():
+    while True:
+        time.sleep(120)
+        backup_now()
+
+
+def restore_backup(folder) -> str:
+    """New PC: bring the library back from a backup folder. Only into an empty library, never over books."""
+    src = Path(folder) / BACKUP_NAME
+    if not (src / "library.db").exists():
+        src = Path(folder)  # they picked the "Boighor backup" folder itself
+    if not (src / "library.db").exists():
+        return f"No Boighor backup found in {folder}"
+    if q("SELECT 1 FROM books WHERE status<>'capturing'", one=True):
+        return "Your library already has books, so nothing was restored (this is for a new or empty PC)."
+    keep = {k: v for k, v in get_settings().items() if k in ("photos_folder", "backup_folder")}  # this PC's places
+    s, d = sqlite3.connect(src / "library.db"), con()
+    try:
+        s.backup(d)
+    finally:
+        s.close()
+        d.close()
+    if (src / "photos").is_dir():
+        shutil.copytree(src / "photos", PHOTOS, dirs_exist_ok=True)
+    for k in ("photos_folder", "backup_folder", "backup_sig"):
+        run("DELETE FROM settings WHERE key=?", (k,))
+    for k, v in keep.items():
+        set_setting(k, v)
+    init_db()  # an older backup gets the new columns
+    compact_numbers()
+    threading.Thread(target=resync_all, daemon=True).start()
+    n = q("SELECT COUNT(*) n FROM books WHERE status<>'capturing'", one=True)["n"]
+    return f"Restored {n} books from the backup."
+
+
 # ---------------- pages ----------------
 @app.context_processor
 def common():
@@ -855,9 +1237,22 @@ def book_save(bid):
 def settings_page():
     msg = None
     if request.method == "POST":
-        if request.form.get("action") == "remove_key":
+        action = request.form.get("action", "")
+        if action == "remove_key":
             set_setting("gemini_key", "")
             msg = "Gemini key removed. Using free OCR only."
+        elif action == "remove_bot":
+            for k in ("telegram_token", "telegram_bot", "telegram_chats", "telegram_offset", "telegram_code"):
+                set_setting(k, "")
+            msg = "Telegram bot removed."
+        elif action.startswith("tg_unlink:"):
+            chats = tg_chats()
+            chats.pop(action.split(":", 1)[1], None)
+            set_setting("telegram_chats", json.dumps(chats, ensure_ascii=False))
+            msg = "Removed. That Telegram account can't use your bot any more."
+        elif action == "restore":
+            msg = restore_backup(request.form.get("backup_folder", "").strip().strip('"')
+                                 or get_settings().get("backup_folder", ""))
         else:
             set_setting("review_mode", "all" if request.form.get("review_mode") == "all" else "problems")
             set_setting("gemini_model", request.form.get("gemini_model", "").strip() or "gemini-flash-latest")
@@ -865,6 +1260,29 @@ def settings_page():
             if folder and Path(folder).is_absolute() and Path(folder) != photos_folder():
                 set_setting("photos_folder", folder)
                 threading.Thread(target=resync_all, daemon=True).start()
+            msg_bot = None
+            token = request.form.get("telegram_token", "").strip()
+            if token:
+                try:
+                    me = tg("getMe", token=token)
+                    if token != get_settings().get("telegram_token"):  # a different bot: start fresh
+                        set_setting("telegram_chats", "{}")
+                        set_setting("telegram_offset", "")
+                    set_setting("telegram_token", token)
+                    set_setting("telegram_bot", me["username"])
+                    set_setting("telegram_code", secrets.token_hex(5))
+                    msg_bot = f"Bot @{me['username']} connected. Scan the code below with your phone to link it."
+                except TgError as e:
+                    msg_bot = f"Bot token not saved: {e}"
+            if "backup_folder" in request.form:
+                bf = request.form["backup_folder"].strip().strip('"')
+                if bf and not Path(bf).is_dir():
+                    msg_bot = (msg_bot or "") + f" Backup folder not saved: {bf} doesn't exist."
+                elif bf != (get_settings().get("backup_folder") or ""):
+                    set_setting("backup_folder", bf)
+                    set_setting("backup_sig", "")
+                    if bf:
+                        threading.Thread(target=backup_now, daemon=True).start()
             key = request.form.get("gemini_key", "").strip()
             if key:
                 ok, why = pipeline.gemini_check_key(key)
@@ -875,10 +1293,22 @@ def settings_page():
                     msg = f"Key not saved: {why}"
             else:
                 msg = "Saved."
+            if msg_bot:
+                msg = msg_bot if msg == "Saved." else f"{msg} {msg_bot}"
     s = get_settings()
     k = s.get("gemini_key") or ""
     masked = f"{k[:4]}…{k[-3:]}" if k else ""
-    return render_template("settings.html", s=s, masked=masked, msg=msg, data_dir=DATA, folder=photos_folder())
+    bf = s.get("backup_folder") or ""
+    can_restore = bool(bf) and not q("SELECT 1 FROM books WHERE status<>'capturing'", one=True) and (
+        (Path(bf) / BACKUP_NAME / "library.db").exists() or (Path(bf) / "library.db").exists())
+    return render_template("settings.html", s=s, masked=masked, msg=msg, data_dir=DATA, folder=photos_folder(),
+                           tg_link=tg_link(), tg_chats=tg_chats(), guesses=cloud_guesses(), can_restore=can_restore)
+
+
+@app.post("/settings/backup-now")
+def backup_now_route():
+    why = backup_now(force=True)
+    return jsonify(ok=not why, message=why or f"Backed up at {get_settings().get('backup_last', '')[11:16]}")
 
 
 def resync_all():
@@ -916,6 +1346,11 @@ EXPORT_COLS = ["id", "title", "title_en", "subtitle", "authors", "authors_en", "
 
 @app.get("/export.xlsx")
 def export_xlsx():
+    return send_file(io.BytesIO(excel_bytes()), download_name=f"boighor-{datetime.now():%Y-%m-%d}.xlsx",
+                     as_attachment=True)
+
+
+def excel_bytes() -> bytes:
     from openpyxl import Workbook
     from openpyxl.styles import Font
     wb = Workbook()
@@ -935,8 +1370,7 @@ def export_xlsx():
         ws.column_dimensions[ws.cell(1, i).column_letter].width = width
     buf = io.BytesIO()
     wb.save(buf)
-    buf.seek(0)
-    return send_file(buf, download_name=f"boighor-{datetime.now():%Y-%m-%d}.xlsx", as_attachment=True)
+    return buf.getvalue()
 
 
 # ---------------- start ----------------
@@ -1023,6 +1457,9 @@ def main():
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=import_worker, daemon=True).start()
     threading.Thread(target=resync_all, daemon=True).start()  # make sure the Pictures folder is complete
+    threading.Thread(target=tg_poller, daemon=True).start()
+    threading.Thread(target=tg_ticker, daemon=True).start()
+    threading.Thread(target=backup_loop, daemon=True).start()
     import logging
     from werkzeug.serving import make_server
     logging.getLogger("werkzeug").setLevel(logging.ERROR if tray else logging.INFO)

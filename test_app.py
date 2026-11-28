@@ -209,6 +209,103 @@ def main():
     assert again.json.get("dup"), "photos already added are never imported twice"
     print("ok import: 4 books from 7 loose photos")
 
+    # Telegram bot (Telegram itself faked): linking, album = one book, loose photos + Next, results, commands
+    sent, real_tg, real_dl = [], A.tg, A.tg_download
+
+    def fake_tg(method, token=None, files=None, _timeout=30, **params):
+        sent.append((method, params, files))
+        return {"username": "test_bot"} if method == "getMe" else {}
+    pics = {"cov": inbox / "r02" / "cover.jpg", "det": inbox / "s01" / "details.jpg"}
+    A.tg, A.tg_download = fake_tg, lambda fid: pics[fid].read_bytes()
+    try:
+        A.set_setting("telegram_token", "1:fake")
+        A.set_setting("telegram_bot", "test_bot")
+        A.set_setting("telegram_code", "abc123")
+
+        def msg(chat, **m):
+            return {"update_id": 1, "message": {"chat": {"id": chat}, "from": {"first_name": "Rafi"}, **m}}
+        A.tg_handle(msg(555, text="hello"))
+        assert "private" in sent[-1][1]["text"] and not A.tg_chats(), "strangers can't use the bot"
+        A.tg_handle(msg(555, photo=[{"file_id": "cov"}]))
+        assert not A.q("SELECT 1 FROM books WHERE tg_chat='555'", one=True), "strangers' photos ignored"
+        A.tg_handle(msg(777, text="/start abc123"))
+        assert A.tg_chats() == {"777": "Rafi"} and A.get_settings()["telegram_code"] != "abc123", "linked; code used up"
+        assert A.tg_link().startswith("https://t.me/test_bot?start=")
+        assert c.get("/qr.png?for=telegram").status_code == 200
+        # album: two photos, one book, closed a few seconds after the last one
+        for fid in ("cov", "det"):
+            A.tg_handle(msg(777, photo=[{"file_id": "x"}, {"file_id": fid}], media_group_id="G1"))
+        album = A.q("SELECT * FROM books WHERE tg_group='G1'", one=True)
+        assert album["status"] == "capturing" and len(A.photos_of(album["id"])) == 2
+        A.tg_tick()
+        assert A.q("SELECT status FROM books WHERE id=?", (album["id"],), one=True)["status"] == "capturing", "too soon"
+        A.run("UPDATE books SET updated_at='2020-01-01T00:00:00' WHERE id=?", (album["id"],))
+        A.tg_tick()
+        assert A.q("SELECT status FROM books WHERE id=?", (album["id"],), one=True)["status"] == "queued"
+        A.run("UPDATE books SET status='processing' WHERE id=?", (album["id"],))
+        A.process_one(album["id"])
+        sent.clear()
+        A.tg_tick()
+        res = [s for s in sent if s[0] in ("sendPhoto", "sendMessage") and str(s[1].get("chat_id")) == "777"]
+        assert res and "9789844581869" in (res[0][1].get("caption") or res[0][1].get("text")), sent
+        sent.clear()
+        A.tg_tick()
+        assert not sent, "result is sent once"
+        # loose photos: caption sets the type, the Next book button closes it
+        A.tg_handle(msg(777, document={"file_id": "det", "mime_type": "image/jpeg"}, caption="Details"))
+        loose = A.tg_open_book(777)
+        assert (A.photos_of(loose)[0]["kind"], A.photos_of(loose)[0]["kind_by"]) == ("details", "user")
+        assert sent[-1][1].get("reply_markup"), "Next book button offered"
+        A.tg_handle({"update_id": 2, "callback_query": {"id": "q", "data": "next", "message": {"chat": {"id": 777}}}})
+        assert A.q("SELECT status FROM books WHERE id=?", (loose,), one=True)["status"] == "queued"
+        A.run("UPDATE books SET status='final' WHERE id=?", (loose,))
+        # search, stats, excel
+        A.tg_handle(msg(777, text="97898445818"))
+        assert f"#{album['id']}" in sent[-1][1]["text"], sent[-1]
+        A.tg_handle(msg(777, text="/stats"))
+        assert "books in your catalog" in sent[-1][1]["text"]
+        A.tg_handle(msg(777, text="/excel"))
+        assert sent[-1][0] == "sendDocument" and sent[-1][2]["document"][1][:2] == b"PK"
+
+        # no internet while downloading: the error goes up to the poller, which keeps the message for later
+        def offline(fid):
+            raise A.TgError("ConnectionError", network=True)
+        A.tg_download = offline
+        try:
+            A.tg_handle(msg(777, photo=[{"file_id": "cov"}]))
+            raise AssertionError("should raise")
+        except A.TgError as e:
+            assert e.network
+        # settings page shows the bot (never the token); unlinking and removing work
+        page = c.get("/settings").get_data(as_text=True)
+        assert "@test_bot" in page and "Rafi" in page and "1:fake" not in page
+        c.post("/settings", data={"action": "tg_unlink:777"})
+        assert A.tg_chats() == {}
+        c.post("/settings", data={"action": "remove_bot"})
+        assert not A.get_settings().get("telegram_token")
+    finally:
+        A.tg, A.tg_download = real_tg, real_dl
+    A.run("UPDATE books SET status='final' WHERE status IN ('queued','processing') AND tg_chat IS NOT NULL")
+    print("ok telegram bot")
+
+    # cloud backup: a full mirror (library, photos, spreadsheet) into a synced folder
+    cloud = Path(tmp) / "MyDrive"
+    cloud.mkdir()
+    c.post("/settings", data={"review_mode": "problems", "gemini_model": "", "backup_folder": str(cloud)})
+    assert A.get_settings()["backup_folder"] == str(cloud)
+    r = c.post("/settings/backup-now").json
+    assert r["ok"], r
+    bk = cloud / A.BACKUP_NAME
+    nbooks = A.q("SELECT COUNT(*) n FROM books WHERE status<>'capturing'", one=True)["n"]
+    b = sqlite3.connect(bk / "library.db")
+    assert b.execute("SELECT COUNT(*) FROM books WHERE status<>'capturing'").fetchone()[0] == nbooks
+    b.close()
+    nfiles = len([p for p in A.PHOTOS.rglob("*") if p.is_file()])
+    assert len([p for p in (bk / "photos").rglob("*") if p.is_file()]) == nfiles
+    assert (bk / "Boighor catalog.xlsx").exists()
+    assert 'value="restore"' not in c.get("/settings").get_data(as_text=True), "no restore over a full library"
+    print("ok cloud backup")
+
     # the phone shows the book's place in the library, not the internal id (which keeps counting after deletions)
     # numbers stay 1, 2, 3... : delete books in the middle and the rest move up, folders and photos follow
     for ph in c.get("/api/current").json["photos"]:  # (a book the phone is still filling is kept; empty it first)
@@ -230,6 +327,16 @@ def main():
         c.post("/book/1", data={"action": "delete"})
     assert c.get("/api/current").json["id"] == 1
     print("ok book numbers after deletions")
+
+    # restore: the emptied library comes back from the cloud copy (a new PC)
+    assert 'value="restore"' in c.get("/settings").get_data(as_text=True)
+    c.post("/settings", data={"action": "restore"})
+    assert A.q("SELECT COUNT(*) n FROM books WHERE status<>'capturing'", one=True)["n"] == nbooks
+    assert A.get_settings()["backup_folder"] == str(cloud), "this PC's folders kept"
+    p = A.q("SELECT file FROM photos LIMIT 1", one=True)
+    assert (A.PHOTOS / p["file"]).exists(), "photos restored"
+    assert "nothing was restored" in A.restore_backup(str(cloud)), "never restores over books"
+    print("ok restore from backup")
 
     # https certificate is created once and reused
     assert A.ensure_cert() == A.ensure_cert()

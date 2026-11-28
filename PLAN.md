@@ -321,3 +321,17 @@ that failed) to the **Gemini API** (free tier via Google AI Studio) as an option
 1. ~~API key~~: decided, free OCR first.
 2. Is your friend's PC Windows 10/11? (You test first on yours, so this only matters at hand-off.)
 3. Sample photos for Phase 0: 10–15 books, mostly Bangla.
+
+**v0.8.0 (2026-11-28): Telegram bot; cloud backup folder.**
+- Telegram (bring your own bot from @BotFather, token in Settings): the PC long-polls `getUpdates`, so no
+  server and no shared Wi-Fi. Linking via QR / `t.me/<bot>?start=<code>` (one-time code; only linked chats are
+  served). Album = one book (closed 5 s after its last photo); loose photos collect until ✅ Next book / `/next`
+  (or 10 idle minutes). Caption cover/details/barcode sets the type. Result (cover + fields + problems) sent
+  back once per book. Text = search; `/last`, `/stats`, `/excel`. No internet while downloading: the update
+  isn't acknowledged, so it's retried. Telegram keeps unread updates ~24 h. Token never logged or shown.
+  books: `tg_chat`, `tg_group`, `tg_notified`.
+- Cloud backup: Settings → a folder Drive/OneDrive/Dropbox syncs. Every 2 min (if changed) mirrors
+  `Boighor backup/` = library.db (SQLite backup API, atomic replace), photos/, `Boighor catalog.xlsx`.
+  Restore only into an empty library (new PC); keeps this PC's folder settings.
+- Next ideas: always-on auto-straighten (Gemini corners when detectors disagree); Google sign-in + live Sheet;
+  official shared bot via a Cloudflare Worker relay.
