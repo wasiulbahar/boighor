@@ -48,6 +48,23 @@
       {% if tg_chats %}<label class="sm">Linked accounts</label>
         {% for id, name in tg_chats.items() %}<div class="row">{{ name }}
           <button class="btn" name="action" value="tg_unlink:{{ id }}">Remove</button></div>{% endfor %}{% endif %}
+      <div style="margin:16px 0 4px; padding:12px 14px; border:1px solid var(--line); border-radius:10px">
+        <b>📦 Backup to Telegram</b> <span class="muted">(free, unlimited)</span>
+        {% if tgb.chat %}
+          <div style="margin-top:6px">Backing up to <b>{{ tgb.title }}</b> ✓
+            <span class="muted" style="font-size:13px"> · {{ tgb.done }} of {{ tgb.total }} photo files uploaded{% if tgb.last %} · last backup {{ tgb.last }}{% endif %}</span></div>
+          <div id="tgbs" class="muted" style="font-size:13px; margin-top:4px">{{ tgb.status or '' }}</div>
+          <div class="row" style="margin-top:8px">
+            {% if tgb.can_restore %}<button class="btn primary" name="action" value="tg_restore">Restore from Telegram</button>{% endif %}
+            <button class="btn" name="action" value="tgb_off" onclick="return confirm('Stop backing up to Telegram?')">Turn off</button></div>
+        {% else %}
+          <ol class="muted" style="margin:6px 0 0; padding-left:20px">
+            <li>In Telegram: <b>New Channel</b> → name it e.g. <i>Boighor backup</i> → <b>Private</b>.</li>
+            <li>In the channel: <b>Administrators → Add Admin</b> → search <b>@{{ s.telegram_bot }}</b> → Save.</li>
+            <li>That's it: Boighor notices by itself and starts uploading (about 20 photos a minute at first; after that only new ones).</li></ol>
+          <p class="muted" style="font-size:13px; margin:6px 0 0">On a new PC: paste the same bot token here, scan the code above, and a <b>Restore from Telegram</b> button appears.</p>
+        {% endif %}
+      </div>
       <label class="sm" for="tt">Replace bot token</label>
     {% else %}
       <ol class="muted" style="margin:0 0 4px; padding-left:20px">
@@ -96,6 +113,15 @@ async function testKey(btn) {
   btn.textContent = 'Testing…';
   const r = await (await fetch('/settings/test-key', {method:'POST'})).json();
   btn.textContent = r.ok ? '✓ Works' : '✕ ' + r.message;
+}
+// live progress while uploading / restoring
+const tgbs = document.getElementById('tgbs');
+if (tgbs && tgbs.textContent.trim()) {
+  const t = setInterval(async () => {
+    const r = await (await fetch('/settings/tgb-status')).json();
+    tgbs.textContent = r.status || '';
+    if (!r.status || r.status.startsWith('✓')) { clearInterval(t); setTimeout(() => location.replace('/settings#telegram'), 1500); }
+  }, 3000);
 }
 async function backupNow(btn) {
   btn.textContent = 'Backing up…';

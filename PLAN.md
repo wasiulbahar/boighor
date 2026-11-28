@@ -333,5 +333,11 @@ that failed) to the **Gemini API** (free tier via Google AI Studio) as an option
 - Cloud backup: Settings → a folder Drive/OneDrive/Dropbox syncs. Every 2 min (if changed) mirrors
   `Boighor backup/` = library.db (SQLite backup API, atomic replace), photos/, `Boighor catalog.xlsx`.
   Restore only into an empty library (new PC); keeps this PC's folder settings.
+- Telegram backup: user makes a private channel and adds the bot as admin (`my_chat_member` update; only
+  accepted from a linked user). Every file under photos/ posted as a document (full quality; `tg_backup`
+  table keeps path -> file_id), ~20 posts/min. After changes the library is posted and pinned (secrets and
+  PC-specific settings stripped). A pointer message "[channel id]" is pinned in the user's chat with the bot;
+  on a new PC, linking reads it, and Restore downloads the pinned library, then every photo by file_id
+  (resumable). Bot API limits: 50 MB upload, 20 MB download per file.
 - Next ideas: always-on auto-straighten (Gemini corners when detectors disagree); Google sign-in + live Sheet;
   official shared bot via a Cloudflare Worker relay.

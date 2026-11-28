@@ -306,6 +306,61 @@ def main():
     assert 'value="restore"' not in c.get("/settings").get_data(as_text=True), "no restore over a full library"
     print("ok cloud backup")
 
+    # Telegram backup (Telegram faked, but it keeps what's posted): channel picked up, photos + library posted
+    store = {"files": {}, "pinned": {}, "msgs": {}, "n": 0, "posts": 0}
+
+    def fake_tg2(method, token=None, files=None, _timeout=30, **p):
+        if method in ("sendMessage", "sendDocument"):
+            store["n"] += 1
+            mid, res = store["n"], {"message_id": store["n"]}
+            if files:
+                store["posts"] += 1
+                res["document"] = {"file_id": f"f{mid}"}
+                store["files"][f"f{mid}"] = files["document"][1]
+            store["msgs"][(str(p["chat_id"]), mid)] = {"message_id": mid, "text": p.get("text"),
+                                                       **({"document": res["document"]} if files else {})}
+            return res
+        if method == "pinChatMessage":
+            store["pinned"][str(p["chat_id"])] = store["msgs"][(str(p["chat_id"]), p["message_id"])]
+        if method == "deleteMessage":
+            store["msgs"].pop((str(p["chat_id"]), p["message_id"]), None)
+        if method == "getChat":
+            return {"title": "Boighor backup", "pinned_message": store["pinned"].get(str(p["chat_id"]))}
+        return {}
+    A.tg, A.tg_download, A.TG_POST_GAP = fake_tg2, lambda fid: store["files"][fid], 0
+    A.set_setting("telegram_token", "1:fake")
+    A.set_setting("telegram_bot", "test_bot")
+    A.set_setting("telegram_chats", '{"777": "Rafi"}')
+    A.set_setting("gemini_key", "AIza-secret")
+
+    def added(by, status="administrator"):
+        return {"update_id": 9, "my_chat_member": {"chat": {"id": -100555, "type": "channel", "title": "Boighor backup"},
+                                                   "from": {"id": by}, "new_chat_member": {"status": status}}}
+    A.tg_handle(added(999))
+    assert not A.get_settings().get("telegram_backup_chat"), "a stranger's channel is never used"
+    A.tg_handle(added(777))
+    assert A.get_settings()["telegram_backup_chat"] == "-100555"
+    assert A.POINTER_RE.search(store["pinned"]["777"]["text"]), "pointer pinned in the user's chat"
+    A.tg_backup_now()  # does the work, or returns at once if the automatic upload is already running...
+    while A.TG_BACKUP_LOCK.locked():  # ...then wait for that one to finish
+        __import__("time").sleep(0.2)
+    nfiles = len([p for p in A.PHOTOS.rglob("*") if p.is_file()])
+    assert A.q("SELECT COUNT(*) n FROM tg_backup", one=True)["n"] == nfiles
+    lib = store["pinned"]["-100555"]["document"]["file_id"]
+    snap = Path(tmp) / "snap.db"
+    snap.write_bytes(store["files"][lib])
+    sc = sqlite3.connect(snap)
+    keys = {r[0] for r in sc.execute("SELECT key FROM settings")}
+    assert sc.execute("SELECT COUNT(*) FROM books WHERE status<>'capturing'").fetchone()[0] == nbooks
+    sc.close()
+    assert not keys & {"gemini_key", "telegram_token", "telegram_chats"}, "no secrets posted to the channel"
+    posts = store["posts"]
+    A.tg_backup_now()
+    assert store["posts"] == posts, "nothing changed: nothing posted"
+    page = c.get("/settings").get_data(as_text=True)
+    assert "Backing up to <b>Boighor backup</b>" in page and 'value="tg_restore"' not in page
+    print("ok telegram backup:", nfiles, "files")
+
     # the phone shows the book's place in the library, not the internal id (which keeps counting after deletions)
     # numbers stay 1, 2, 3... : delete books in the middle and the rest move up, folders and photos follow
     for ph in c.get("/api/current").json["photos"]:  # (a book the phone is still filling is kept; empty it first)
@@ -337,6 +392,34 @@ def main():
     assert (A.PHOTOS / p["file"]).exists(), "photos restored"
     assert "nothing was restored" in A.restore_backup(str(cloud)), "never restores over books"
     print("ok restore from backup")
+
+    # restore from Telegram on a "new PC": empty library, same bot; linking finds the channel via the pinned pointer
+    A.run("UPDATE books SET status='final' WHERE status IN ('queued','processing')")  # nothing being read
+    # a book still being filled with a LOW number below finished ones: renumbering must not collide
+    low = A.q("SELECT MIN(id) n FROM books WHERE status<>'capturing'", one=True)["n"]
+    A.run("UPDATE books SET status='capturing' WHERE id=?", (low,))
+    A.run("UPDATE books SET status='final' WHERE id=?", (low,)) if not A.photos_of(low) else None
+    while A.q("SELECT COUNT(*) n FROM books WHERE status<>'capturing'", one=True)["n"]:
+        first = A.q("SELECT MIN(id) n FROM books WHERE status<>'capturing'", one=True)["n"]
+        assert c.post(f"/book/{first}", data={"action": "delete"}).status_code == 302
+    for r in A.q("SELECT id FROM books"):
+        A.run("DELETE FROM photos WHERE book_id=?", (r["id"],))
+    A.run("DELETE FROM books")
+    for k in ("telegram_backup_chat", "telegram_chats", "gemini_key"):
+        A.set_setting(k, "")
+    A.set_setting("telegram_code", "newpc1")
+    A.tg_handle({"update_id": 10, "message": {"chat": {"id": 777}, "from": {"first_name": "Rafi"}, "text": "/start newpc1"}})
+    assert A.get_settings()["telegram_backup_chat"] == "-100555", "backup channel found after linking"
+    assert 'value="tg_restore"' in c.get("/settings").get_data(as_text=True)
+    A.tg_restore()
+    assert A.get_settings()["tgb_status"].startswith("✓"), A.get_settings()["tgb_status"]
+    assert A.q("SELECT COUNT(*) n FROM books WHERE status<>'capturing'", one=True)["n"] == nbooks
+    assert all((A.PHOTOS / r["file"]).exists() for r in A.q("SELECT file FROM photos")), "every photo back"
+    assert A.get_settings()["telegram_chats"] == '{"777": "Rafi"}', "this PC's link kept"
+    A.tg_restore()
+    assert "already has books" in A.get_settings()["tgb_status"], "never restores over books"
+    A.tg, A.tg_download = real_tg, real_dl
+    print("ok restore from Telegram")
 
     # https certificate is created once and reused
     assert A.ensure_cert() == A.ensure_cert()

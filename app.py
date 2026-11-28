@@ -6,6 +6,7 @@ so replacing Boighor.exe with a newer version keeps the library intact.
 import io
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -81,6 +82,8 @@ def init_db():
         c.execute("CREATE TABLE IF NOT EXISTS photos (id INTEGER PRIMARY KEY AUTOINCREMENT, book_id INTEGER, "
                   "file TEXT, kind TEXT, created_at TEXT)")
         c.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+        # Telegram backup: each photo file posted to the backup channel (file_id lets a new PC download it)
+        c.execute("CREATE TABLE IF NOT EXISTS tg_backup (path TEXT PRIMARY KEY, file_id TEXT, message_id INTEGER)")
         # import: photos waiting to be grouped into books. status: new -> ready (read) -> done (added) | error
         c.execute("CREATE TABLE IF NOT EXISTS imports (id INTEGER PRIMARY KEY AUTOINCREMENT, file TEXT, name TEXT, "
                   "folder TEXT, sha1 TEXT, taken REAL, seq REAL, kind TEXT, kind_by TEXT, isbn TEXT, split TEXT, "
@@ -131,24 +134,35 @@ def compact_numbers():
                 set_setting("current_book", "")
     if not q("SELECT 1 FROM books WHERE status IN ('queued','processing')", one=True):
         ids = [r["id"] for r in q("SELECT id FROM books ORDER BY status='capturing', id")]  # finished first
+        moves = [(new, old) for new, old in enumerate(ids, 1) if new != old]
+        # two steps (old -> -old -> new): a book still being filled can sit below finished ones, so a target
+        # number may still be taken when we get to it
+        with con() as c:
+            for step in ((lambda new, old: (-old, old)), (lambda new, old: (new, -old))):
+                for new, old in moves:
+                    to, frm = step(new, old)
+                    c.execute("UPDATE books SET id=? WHERE id=?", (to, frm))
+                    c.execute("UPDATE photos SET book_id=? WHERE book_id=?", (to, frm))
+                    c.execute("UPDATE books SET duplicate_of=? WHERE duplicate_of=?", (to, frm))
         cur = get_settings().get("current_book")
-        for new, old in enumerate(ids, 1):  # ascending, so the new number is always free
-            if new == old:
-                continue
-            with con() as c:
-                c.execute("UPDATE books SET id=? WHERE id=?", (new, old))
-                c.execute("UPDATE photos SET book_id=? WHERE book_id=?", (new, old))
-                c.execute("UPDATE books SET duplicate_of=? WHERE duplicate_of=?", (new, old))
+        for new, old in moves:
             if cur == str(old):
                 set_setting("current_book", str(new))
-                cur = str(new)
-            try:  # Pictures/Boighor/0005 - Title -> 0001 - Title
+                break
+        with FOLDER_LOCK:
+            try:  # Pictures/Boighor/0005 - Title -> 0001 - Title (same two steps)
                 root = photos_folder()
-                for d in list(root.glob(f"{old:04d} - *")) if root.exists() else []:
-                    d.rename(root / (f"{new:04d}" + d.name[4:]))
+                staged = []
+                for new, old in moves:
+                    for d in list(root.glob(f"{old:04d} - *")) if root.exists() else []:
+                        tmp = d.rename(root / f"~{old}{d.name[4:]}")
+                        staged.append((new, tmp, d.name[4:]))
+                for new, tmp, rest in staged:
+                    tmp.rename(root / f"{new:04d}{rest}")
             except OSError:
                 traceback.print_exc()
-            sync_folder(new)
+            for new, _ in moves:
+                sync_folder(new)
     run("UPDATE sqlite_sequence SET seq=(SELECT IFNULL(MAX(id), 0) FROM books) WHERE name='books'")
 
 
@@ -265,10 +279,16 @@ def link_or_copy(src: Path, dst: Path):
 
 
 MANAGED = ("cover", "details", "barcode", "photo")
+FOLDER_LOCK = threading.RLock()  # one thread at a time renames / refills the Pictures folders
 
 
 def sync_folder(bid):
     """Keep Pictures\\Boighor\\0001 - Title\\cover.jpg, details.jpg ... in step with the app. Best effort."""
+    with FOLDER_LOCK:
+        _sync_folder(bid)
+
+
+def _sync_folder(bid):
     try:
         root = photos_folder()
         root.mkdir(parents=True, exist_ok=True)
@@ -876,6 +896,8 @@ def tg_next(chat, quiet=False):
 
 
 def tg_handle(u):
+    if "my_chat_member" in u:  # added to / removed from the backup channel
+        return tg_backup_chat_changed(u)
     if "callback_query" in u:  # the ✅ Next book button
         cq = u["callback_query"]
         chat = cq["message"]["chat"]["id"]
@@ -899,6 +921,7 @@ def tg_handle(u):
             set_setting("telegram_chats", json.dumps(chats, ensure_ascii=False))
             set_setting("telegram_code", secrets.token_hex(5))  # each link works once
             tg_send(chat, "✅ Linked to Boighor on your PC.\n\n" + TG_HELP)
+            tg_find_backup(chat)
         else:
             tg_send(chat, "This is a private Boighor bot. To use it, open Boighor on the PC → Settings → Telegram "
                           "and scan the code there.")
@@ -1028,7 +1051,7 @@ def tg_poller():
             continue
         try:
             ups = tg("getUpdates", token=token, offset=int(get_settings().get("telegram_offset") or 0),
-                     timeout=25, allowed_updates=["message", "callback_query"], _timeout=40)
+                     timeout=25, allowed_updates=["message", "callback_query", "my_chat_member"], _timeout=40)
         except TgError as e:
             print(f"{now()} telegram: {e}")
             time.sleep(10)
@@ -1122,6 +1145,33 @@ def backup_loop():
     while True:
         time.sleep(120)
         backup_now()
+        try:
+            tg_backup_now()
+        except Exception:
+            traceback.print_exc()
+
+
+# Settings that belong to this PC (or are secrets): never posted to Telegram, and a restore never overwrites them.
+PC_KEYS = ("photos_folder", "backup_", "telegram_", "gemini_key", "tgb_")
+
+
+def restore_db(src_db: Path):
+    """Copy a backed-up library over the (empty) current one, keeping this PC's own settings."""
+    with con() as c:
+        mine = {r[0]: r[1] for r in c.execute("SELECT key, value FROM settings")}
+    s, d = sqlite3.connect(src_db), con()
+    try:
+        s.backup(d)
+    finally:
+        s.close()
+        d.close()
+    for k in list(mine) + [r["key"] for r in q("SELECT key FROM settings")]:
+        if k.startswith(PC_KEYS) and mine.get(k):  # this PC's value wins; the backup's fills gaps (e.g. Gemini key)
+            set_setting(k, mine[k])
+    for k in ("backup_sig", "tgb_sig"):
+        run("DELETE FROM settings WHERE key=?", (k,))
+    init_db()  # an older backup gets the new columns
+    compact_numbers()
 
 
 def restore_backup(folder) -> str:
@@ -1133,24 +1183,179 @@ def restore_backup(folder) -> str:
         return f"No Boighor backup found in {folder}"
     if q("SELECT 1 FROM books WHERE status<>'capturing'", one=True):
         return "Your library already has books, so nothing was restored (this is for a new or empty PC)."
-    keep = {k: v for k, v in get_settings().items() if k in ("photos_folder", "backup_folder")}  # this PC's places
-    s, d = sqlite3.connect(src / "library.db"), con()
-    try:
-        s.backup(d)
-    finally:
-        s.close()
-        d.close()
+    restore_db(src / "library.db")
     if (src / "photos").is_dir():
         shutil.copytree(src / "photos", PHOTOS, dirs_exist_ok=True)
-    for k in ("photos_folder", "backup_folder", "backup_sig"):
-        run("DELETE FROM settings WHERE key=?", (k,))
-    for k, v in keep.items():
-        set_setting(k, v)
-    init_db()  # an older backup gets the new columns
-    compact_numbers()
     threading.Thread(target=resync_all, daemon=True).start()
     n = q("SELECT COUNT(*) n FROM books WHERE status<>'capturing'", one=True)["n"]
     return f"Restored {n} books from the backup."
+
+
+# ---------------- Telegram backup: a private channel the user adds their bot to ----------------
+# Every photo is posted there as a file (full quality); the library is posted after changes and pinned.
+# A message pinned in the user's own chat with the bot points to the channel, so a new PC can find it.
+TG_POST_GAP = 3.1   # Telegram allows a bot about 20 posts a minute in one channel
+TG_BACKUP_LOCK = threading.Lock()
+POINTER_RE = re.compile(r"\[(-?\d+)\]\s*$")
+
+
+def tg_backup_chat_changed(u):
+    """The bot was made an admin of a channel/group (backup on), or removed from it (backup off)."""
+    cm = u["my_chat_member"]
+    chat, who = cm["chat"], str((cm.get("from") or {}).get("id"))
+    status = cm["new_chat_member"]["status"]
+    if chat["type"] == "private":
+        return
+    if status == "administrator":
+        if who not in tg_chats():
+            return  # someone else added the bot: never post the library into a stranger's channel
+        set_setting("telegram_backup_chat", str(chat["id"]))
+        set_setting("telegram_backup_title", chat.get("title") or "Boighor backup")
+        set_setting("tgb_sig", "")
+        title = chat.get("title") or "your channel"
+        msg = tg_send(who, f"📦 Boighor now backs up your library to “{title}”.\nKeep this message pinned: a new PC "
+                           f"uses it to find your backup. [{chat['id']}]")
+        if msg:
+            try:
+                tg("pinChatMessage", chat_id=who, message_id=msg["message_id"], disable_notification=True)
+            except TgError:
+                pass
+        threading.Thread(target=tg_backup_now, daemon=True).start()
+    elif str(chat["id"]) == get_settings().get("telegram_backup_chat") and status in ("left", "kicked", "member",
+                                                                                    "restricted"):
+        set_setting("telegram_backup_chat", "")
+        for c in tg_chats():
+            tg_send(c, f"⚠️ Boighor can no longer post to “{chat.get('title')}”, so Telegram backup is off. "
+                       "Make the bot an admin of a channel again to turn it back on.")
+
+
+def tg_find_backup(chat):
+    """After linking on a new PC: the pinned pointer message tells us which channel holds the backup."""
+    if get_settings().get("telegram_backup_chat"):
+        return
+    try:
+        pinned = (tg("getChat", chat_id=chat).get("pinned_message") or {}).get("text") or ""
+    except TgError:
+        return
+    m = POINTER_RE.search(pinned)
+    if not m:
+        return
+    try:
+        ch = tg("getChat", chat_id=m.group(1))
+    except TgError:
+        return  # channel deleted, or the bot isn't in it any more
+    set_setting("telegram_backup_chat", m.group(1))
+    set_setting("telegram_backup_title", ch.get("title") or "Boighor backup")
+    if (ch.get("pinned_message") or {}).get("document") and not q("SELECT 1 FROM books WHERE status<>'capturing'",
+                                                                   one=True):
+        tg_send(chat, f"📦 Found your backup in “{ch.get('title')}”. To bring your books to this PC: "
+                      "Boighor → Settings → Telegram → Restore from Telegram.")
+
+
+def tg_post_file(chat, name, data, caption=""):
+    r = tg("sendDocument", chat_id=chat, caption=caption[:1000], disable_notification=True, _timeout=120,
+           files={"document": (name, data)})
+    return r["document"]["file_id"], r["message_id"]
+
+
+def tg_backup_now():
+    """Post new photos and (if anything changed) the library to the backup channel. Safe to call any time."""
+    chat = get_settings().get("telegram_backup_chat")
+    if not chat or not get_settings().get("telegram_token") or not TG_BACKUP_LOCK.acquire(blocking=False):
+        return
+    try:
+        have = {p.relative_to(PHOTOS).as_posix() for p in PHOTOS.rglob("*") if p.is_file()}
+        done = {r["path"]: r for r in q("SELECT * FROM tg_backup")}
+        new = sorted(have - set(done))
+        for i, f in enumerate(new):
+            if get_settings().get("telegram_backup_chat") != chat:
+                return  # turned off meanwhile
+            set_setting("tgb_status", f"Uploading photos: {i + 1} of {len(new)}")
+            p = q("SELECT book_id, kind FROM photos WHERE file=? OR crop=?", (f, f), one=True)
+            b = p and q("SELECT title FROM books WHERE id=?", (p["book_id"],), one=True)
+            cap = f"#{p['book_id']} {(b and b['title']) or ''} · {p['kind'] or 'photo'}" if p else f
+            fid, mid = tg_post_file(chat, f.replace("/", "_"), (PHOTOS / f).read_bytes(), cap)
+            run("INSERT OR REPLACE INTO tg_backup (path, file_id, message_id) VALUES (?, ?, ?)", (f, fid, mid))
+            time.sleep(TG_POST_GAP)
+        for f in set(done) - have:  # deleted from the library: tidy the channel too (best effort)
+            try:
+                tg("deleteMessage", chat_id=chat, message_id=done[f]["message_id"])
+            except TgError:
+                pass
+            run("DELETE FROM tg_backup WHERE path=?", (f,))
+        sig = json.dumps([tuple(q("SELECT COUNT(*), MAX(updated_at) FROM books", one=True)),
+                          tuple(q("SELECT COUNT(*) FROM tg_backup", one=True))])
+        if sig != get_settings().get("tgb_sig"):
+            tmp = DATA / "tg-backup.db"
+            tmp.unlink(missing_ok=True)
+            src, dst = con(), sqlite3.connect(tmp)
+            try:
+                src.backup(dst)
+                for k in [r[0] for r in dst.execute("SELECT key FROM settings")]:
+                    if k.startswith(PC_KEYS) or k == "current_book":  # no secrets in the channel
+                        dst.execute("DELETE FROM settings WHERE key=?", (k,))
+                dst.commit()
+            finally:
+                dst.close()
+                src.close()
+            n = q("SELECT COUNT(*) n FROM books WHERE status<>'capturing'", one=True)["n"]
+            fid, mid = tg_post_file(chat, f"boighor-library-{datetime.now():%Y-%m-%d_%H%M}.db", tmp.read_bytes(),
+                                    f"📚 Boighor library: {n} books. Pinned = latest.")
+            tmp.unlink(missing_ok=True)
+            tg("pinChatMessage", chat_id=chat, message_id=mid, disable_notification=True)
+            old = get_settings().get("tgb_db_msg")
+            if old:
+                try:
+                    tg("deleteMessage", chat_id=chat, message_id=int(old))
+                except TgError:
+                    pass
+            set_setting("tgb_db_msg", str(mid))
+            set_setting("tgb_sig", sig)
+        set_setting("tgb_status", "")
+        set_setting("tgb_last", now())
+    except TgError as e:
+        set_setting("tgb_status", f"Paused: {e}" + (" (will retry)" if e.network else ""))
+    except Exception as e:
+        traceback.print_exc()
+        set_setting("tgb_status", f"Paused: {e.__class__.__name__}: {e}")
+    finally:
+        TG_BACKUP_LOCK.release()
+
+
+def tg_restore():
+    """New PC: library from the channel's pinned file, then every photo back from the channel."""
+    try:
+        resuming = get_settings().get("tgb_restoring") == "1"  # stopped half-way earlier: just fetch the rest
+        if not resuming:
+            if q("SELECT 1 FROM books WHERE status<>'capturing'", one=True):
+                return set_setting("tgb_status", "Your library already has books, so nothing was restored.")
+            chat = get_settings().get("telegram_backup_chat")
+            set_setting("tgb_status", "Restoring: getting the library…")
+            doc = (tg("getChat", chat_id=chat).get("pinned_message") or {}).get("document")
+            if not doc:
+                return set_setting("tgb_status", "No Boighor library pinned in the backup channel.")
+            tmp = DATA / "tg-restore.db"
+            tmp.write_bytes(tg_download(doc["file_id"]))
+            restore_db(tmp)
+            tmp.unlink(missing_ok=True)
+            set_setting("tgb_restoring", "1")
+        rows = q("SELECT path, file_id FROM tg_backup")
+        for i, r in enumerate(rows):
+            set_setting("tgb_status", f"Restoring photos: {i + 1} of {len(rows)}")
+            dst = PHOTOS / r["path"]
+            if not dst.exists():
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(tg_download(r["file_id"]))
+        set_setting("tgb_restoring", "")
+        set_setting("tgb_sig", "")  # the next backup re-pins the library from this PC
+        threading.Thread(target=resync_all, daemon=True).start()
+        n = q("SELECT COUNT(*) n FROM books WHERE status<>'capturing'", one=True)["n"]
+        set_setting("tgb_status", f"✓ Restored {n} books from Telegram.")
+    except TgError as e:
+        set_setting("tgb_status", f"Restore stopped: {e}. Click Restore again to continue.")
+    except Exception as e:
+        traceback.print_exc()
+        set_setting("tgb_status", f"Restore stopped: {e.__class__.__name__}: {e}")
 
 
 # ---------------- pages ----------------
@@ -1242,7 +1447,8 @@ def settings_page():
             set_setting("gemini_key", "")
             msg = "Gemini key removed. Using free OCR only."
         elif action == "remove_bot":
-            for k in ("telegram_token", "telegram_bot", "telegram_chats", "telegram_offset", "telegram_code"):
+            for k in ("telegram_token", "telegram_bot", "telegram_chats", "telegram_offset", "telegram_code",
+                      "telegram_backup_chat"):
                 set_setting(k, "")
             msg = "Telegram bot removed."
         elif action.startswith("tg_unlink:"):
@@ -1250,6 +1456,13 @@ def settings_page():
             chats.pop(action.split(":", 1)[1], None)
             set_setting("telegram_chats", json.dumps(chats, ensure_ascii=False))
             msg = "Removed. That Telegram account can't use your bot any more."
+        elif action == "tg_restore":
+            set_setting("tgb_status", "Restoring…")
+            threading.Thread(target=tg_restore, daemon=True).start()
+            msg = "Restoring from Telegram. This can take a while for many photos; you can keep using Boighor."
+        elif action == "tgb_off":
+            set_setting("telegram_backup_chat", "")
+            msg = "Telegram backup turned off. What's already in the channel stays there."
         elif action == "restore":
             msg = restore_backup(request.form.get("backup_folder", "").strip().strip('"')
                                  or get_settings().get("backup_folder", ""))
@@ -1302,7 +1515,24 @@ def settings_page():
     can_restore = bool(bf) and not q("SELECT 1 FROM books WHERE status<>'capturing'", one=True) and (
         (Path(bf) / BACKUP_NAME / "library.db").exists() or (Path(bf) / "library.db").exists())
     return render_template("settings.html", s=s, masked=masked, msg=msg, data_dir=DATA, folder=photos_folder(),
-                           tg_link=tg_link(), tg_chats=tg_chats(), guesses=cloud_guesses(), can_restore=can_restore)
+                           tg_link=tg_link(), tg_chats=tg_chats(), guesses=cloud_guesses(), can_restore=can_restore,
+                           tgb=tgb_info())
+
+
+def tgb_info():
+    s = get_settings()
+    total = sum(1 for p in PHOTOS.rglob("*") if p.is_file())
+    done = q("SELECT COUNT(*) n FROM tg_backup", one=True)["n"]
+    empty = not q("SELECT 1 FROM books WHERE status<>'capturing'", one=True)
+    return {"chat": s.get("telegram_backup_chat"), "title": s.get("telegram_backup_title"),
+            "status": s.get("tgb_status"), "last": (s.get("tgb_last") or "").replace("T", " ")[:16],
+            "done": done, "total": total,
+            "can_restore": bool(s.get("telegram_backup_chat")) and (empty or s.get("tgb_restoring") == "1")}
+
+
+@app.get("/settings/tgb-status")
+def tgb_status():
+    return jsonify(tgb_info())
 
 
 @app.post("/settings/backup-now")
