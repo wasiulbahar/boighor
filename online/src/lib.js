@@ -127,7 +127,8 @@ Each book comes back as a card with buttons: ✅ Looks right, ✏️ Fix, 🏷 S
 🔍 Type any title, author or ISBN to search. Tap a /b12-style number to open that book.
 Menu: ⚠️ To check · 📚 Recent · 📊 Stats · 📤 Excel
 
-/key  change your Gemini key   /privacy  what is stored   /deleteme  delete everything`;
+/key  change your Gemini key   /pc  connect Boighor on your PC
+/privacy  what is stored   /deleteme  delete everything`;
 
 export const KEY_HELP = `🔑 Boighor reads your photos with Google Gemini, using your own free key (it costs nothing).
 
@@ -146,7 +147,7 @@ export const MENU_WORDS = { "⚠️ To check": "/check", "📚 Recent": "/last",
   "📤 Excel": "/excel", "❓ Help": "/help" };
 export const COMMANDS = [["check", "Books that need a look"], ["last", "Latest books"], ["find", "Search: /find title"],
   ["stats", "How many books"], ["excel", "Catalog as a spreadsheet"], ["next", "Finish this book, start the next"],
-  ["key", "Set or change your Gemini key"], ["privacy", "What Boighor stores"], ["deleteme", "Delete all my data"],
+  ["key", "Set or change your Gemini key"], ["pc", "Connect Boighor on your PC"], ["privacy", "What Boighor stores"], ["deleteme", "Delete all my data"],
   ["help", "How to use"]];
 export const NEXT_BUTTON = { inline_keyboard: [[{ text: "✅ Next book", callback_data: "next" }]] };
 
@@ -283,4 +284,13 @@ export async function decrypt(b64, secret) {
   const all = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
   const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: all.slice(0, 12) }, await aesKey(secret), all.slice(12));
   return new TextDecoder().decode(pt);
+}
+
+// ---------- PC sync helpers ----------
+export function hex(n) {
+  return [...crypto.getRandomValues(new Uint8Array(n))].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+export async function sha256(s) {
+  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s)));
+  return [...d].map(b => b.toString(16).padStart(2, "0")).join("");
 }

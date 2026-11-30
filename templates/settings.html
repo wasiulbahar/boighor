@@ -8,6 +8,8 @@
   .opt { display:flex; gap:10px; align-items:flex-start; margin:8px 0 } .opt input { width:auto; margin-top:5px }
   .row { display:flex; gap:10px; align-items:center }
   label.sm { font-size:13px; color:var(--muted); display:block; margin:10px 0 2px }
+  details.adv { margin:0 0 18px } details.adv > summary { cursor:pointer; padding:8px 2px; font-weight:600 }
+  details.adv > summary .muted { font-weight:400; font-size:13px } details.adv[open] > summary { margin-bottom:8px }
 </style>
 {% endblock %}
 {% block body %}
@@ -34,9 +36,34 @@
     <label class="sm" for="m">Model</label>
     <input id="m" name="gemini_model" value="{{ s.gemini_model }}">
   </fieldset>
-  <fieldset id="telegram"><legend>Telegram (send photos from anywhere)</legend>
-    <p class="muted" style="margin-top:0">Send book photos to your own Telegram bot, over Wi-Fi or mobile data; the phone doesn't need to be on the PC's network.
-      The bot replies with what it found, and you can search your catalog from Telegram. Boighor only needs to be running on the PC (in the tray); Telegram holds photos for a day if the PC is off.</p>
+  <fieldset id="online"><legend>Boighor online (@Boighor_official_bot)</legend>
+    <p class="muted" style="margin-top:0">Add and edit books in Telegram with <b>@Boighor_official_bot</b>; it works even when this PC is off.
+      Connected, this PC keeps a full copy: books added in Telegram come here with their photos (and into the Pictures folder),
+      and changes you make here go back to the bot. Syncs every minute while Boighor runs.</p>
+    {% if s.online_token %}
+      <div class="row"><span>Connected ✓ <span class="muted" style="font-size:13px">· {{ online_books }} books linked
+        {% if s.online_last %}· last sync {{ s.online_last.replace('T', ' ')[:16] }}{% endif %}</span></span></div>
+      {% if s.online_error %}<div class="muted" style="font-size:13px; margin-top:4px">⚠ {{ s.online_error }}</div>{% endif %}
+      <div class="row" style="margin-top:10px">
+        <button class="btn" type="button" onclick="syncNow(this)">Sync now</button>
+        <button class="btn danger" name="action" value="online_disconnect" onclick="return confirm('Disconnect this PC from Boighor online? Everything on this PC is kept.')">Disconnect</button></div>
+    {% else %}
+      {% if s.online_error %}<div class="note warn">{{ s.online_error }}</div>{% endif %}
+      <ol class="muted" style="margin:0 0 4px; padding-left:20px">
+        <li>In Telegram, open <b>@Boighor_official_bot</b> (first time: tap Start and add your Gemini key).</li>
+        <li>Send <code>/pc</code>. The bot replies with a code like <code>12345678-ab12cd34</code>.</li>
+        <li>Paste it here and click Connect. Books already on this PC go up to the bot too (details only; photos stay here).</li></ol>
+      <div class="row"><input name="online_code" placeholder="Code from /pc" autocomplete="off" style="max-width:260px">
+        <button class="btn primary" name="action" value="online_connect">Connect</button></div>
+    {% endif %}
+  </fieldset>
+
+  <details class="adv" {{ 'open' if s.telegram_bot }}>
+  <summary>Advanced: your own Telegram bot <span class="muted">(only if you don't want to use @Boighor_official_bot)</span></summary>
+  <fieldset id="telegram"><legend>Your own Telegram bot</legend>
+    <p class="muted" style="margin-top:0">Most people should use <b>Boighor online</b> above. Your own bot is for reading books with this PC's
+      free OCR and no Gemini key, or for not depending on the online service. It only answers while this PC is on with Boighor running
+      (Telegram holds photos for a day if the PC is off), and it can back up to a Telegram channel.</p>
     {% if s.telegram_bot %}
       <div class="row"><span>Bot: <b>@{{ s.telegram_bot }}</b> ✓</span>
         <button class="btn danger" name="action" value="remove_bot" onclick="return confirm('Remove the Telegram bot from Boighor?')">Remove bot</button></div>
@@ -75,6 +102,7 @@
     {% endif %}
     <input id="tt" name="telegram_token" type="password" autocomplete="off" placeholder="123456789:AA…">
   </fieldset>
+  </details>
 
   <fieldset><legend>Cloud backup (optional)</legend>
     <p class="muted" style="margin-top:0">Choose a folder that Google Drive, OneDrive or Dropbox syncs. Boighor keeps a full copy of your library there
@@ -122,6 +150,11 @@ if (tgbs && tgbs.textContent.trim()) {
     tgbs.textContent = r.status || '';
     if (!r.status || r.status.startsWith('✓')) { clearInterval(t); setTimeout(() => location.replace('/settings#telegram'), 1500); }
   }, 3000);
+}
+async function syncNow(btn) {
+  btn.textContent = 'Syncing…';
+  const r = await (await fetch('/settings/online-sync', {method:'POST'})).json();
+  btn.textContent = (r.ok ? '✓ ' : '⚠ ') + r.message;
 }
 async function backupNow(btn) {
   btn.textContent = 'Backing up…';

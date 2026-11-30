@@ -361,3 +361,17 @@ that failed) to the **Gemini API** (free tier via Google AI Studio) as an option
 - Deploy: `npx wrangler login`, `npx wrangler secret put BOT_TOKEN|WEBHOOK_SECRET|KEY_SECRET`,
   `npx wrangler deploy`, then open `https://<worker>/setup?secret=<WEBHOOK_SECRET>` once (sets the webhook
   and the "/" menu). KEY_SECRET must never change (it decrypts stored keys).
+
+## PC <-> Boighor online sync (0.9.0)
+- Bot `/pc` -> one-time code `<chat>-<8 hex>` (10 min). PC Settings -> Boighor online -> Connect: POST /api/pair ->
+  token `<chat>.<secret>` (only a SHA-256 of the secret is stored online). Bot "Unlink all PCs" revokes.
+- Online change tracking: SQLite triggers give every book change the next `rev`; deletions go to `tomb`.
+  `epoch` (new after /deleteme) tells the PC the library was reset.
+- API (Bearer token): GET /api/changes?since=rev (review/final books with data + photo ids, deleted uids, cursor,
+  more), GET /api/photo/<id> (bytes via Telegram), POST /api/push {books: [{uid, status, data, edited, problems}
+  | {uid, deleted}]}.
+- PC: books.uid (shared with the personal bot's cards), books.dirty (changed here), photos.remote_id,
+  online_deleted table. Every 60 s and on "Sync now": push dirty books + deletions, then pull. Pulled books never
+  become dirty; a book dirty here is skipped on pull (this PC wins). Photos are downloaded once, auto-cropped,
+  and linked into Pictures\Boighor. On connect all local books go up (details only; photos stay on the PC).
+  401 or a new epoch -> disconnect, keep everything on the PC.

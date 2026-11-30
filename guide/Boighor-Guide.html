@@ -104,6 +104,20 @@ Key ছাড়াও বইঘর চলে, তবে নকশা-করা 
 paste it in <b>Settings → Gemini</b>. Without it Boighor still works but struggles with decorative cover fonts.
 If Gemini is busy, Boighor retries by itself.</p></div>
 
+<h2>৫ক. Boighor online: কম্পিউটার ছাড়াই Telegram-এ</h2>
+<p>Telegram-এ <b>@Boighor_official_bot</b> খুলে <b>Start</b> চাপুন, বিনামূল্যের Gemini key দিন — ব্যস, ছবি পাঠালেই বই যোগ হয়।
+কম্পিউটার বন্ধ থাকলেও চলে।</p>
+<ol>
+  <li>কম্পিউটারেও সব রাখতে চাইলে: বটে <code>/pc</code> পাঠান, একটা কোড আসবে।</li>
+  <li>বইঘরে <b>Settings → Boighor online</b>-এ কোডটা দিয়ে <b>Connect</b>।</li>
+  <li>এরপর Telegram-এ যোগ করা বই ছবিসহ কম্পিউটারে চলে আসে (প্রতি মিনিটে, বইঘর চালু থাকলে); কম্পিউটারে করা বদলও বটে যায়।
+    একই বই দুই জায়গায় বদলালে কম্পিউটারেরটা থাকে।</li>
+</ol>
+<div class="en"><p><b>Boighor online (no PC needed).</b> Open <b>@Boighor_official_bot</b> in Telegram, tap <b>Start</b> and add a free
+Gemini key; send photos to add books, even with the PC off. To keep everything on the PC too: send <code>/pc</code> to the bot, paste the
+code in <b>Settings → Boighor online</b>, click <b>Connect</b>. Books added in Telegram then come to the PC with their photos (every minute
+while Boighor runs), and changes made on the PC go back to the bot. If a book was changed in both places, the PC's version is kept.</p></div>
+
 <h2>৬. ছবি ও তথ্য কোথায় থাকে</h2>
 <ul>
   <li>সব ছবি: <code>Pictures\Boighor\0001 - বইয়ের নাম\</code> (cover.jpg, details.jpg, barcode.jpg…)।</li>
@@ -112,7 +126,7 @@ If Gemini is busy, Boighor retries by itself.</p></div>
 <div class="en"><p>Photos: <code>Pictures\Boighor\0001 - Title\</code>. Catalog: <code>%LOCALAPPDATA%\Boighor</code>
 (deleting the exe doesn't delete it).</p></div>
 
-<h2>৬ক. Telegram দিয়ে ছবি পাঠানো (ঐচ্ছিক)</h2>
+<h2>৬ক. নিজের Telegram বট (Advanced — সাধারণত দরকার নেই, ৫ক দেখুন)</h2>
 <p>একই Wi-Fi লাগে না — মোবাইল ডেটাতেও চলে। শুধু কম্পিউটারে বইঘর চালু থাকতে হবে (কম্পিউটার বন্ধ থাকলে Telegram এক দিন পর্যন্ত ছবি রেখে দেয়)।</p>
 <ol>
   <li>Telegram-এ <b>@BotFather</b> খুলে <code>/newbot</code> পাঠান। যেকোনো নাম দিন, তারপর <code>bot</code> দিয়ে শেষ হওয়া একটা username।</li>
@@ -125,7 +139,7 @@ If Gemini is busy, Boighor retries by itself.</p></div>
     নাম, লেখক বা ISBN লিখলেই খোঁজে; <code>/b12</code>-এর মতো নম্বরে চাপলে সেই বই খোলে।</li>
 </ol>
 <p>তাই রোজকার কাজের জন্য কম্পিউটারের পর্দা খোলার দরকার নেই — শুধু কম্পিউটার চালু আর বইঘর চলছে থাকলেই হবে। ছবি crop করা কম্পিউটারেই।</p>
-<div class="en"><p><b>Telegram (optional).</b> No shared Wi-Fi needed; works on mobile data while Boighor runs on the PC (Telegram keeps
+<div class="en"><p><b>Your own Telegram bot (advanced; most people should use Boighor online, section 5a).</b> In Settings it's under "Advanced". No shared Wi-Fi needed; works on mobile data while Boighor runs on the PC (Telegram keeps
 photos for a day if the PC is off). In Telegram open <b>@BotFather</b>, send <code>/newbot</code>, pick a name and a username ending in
 <code>bot</code>. Paste the token in <b>Settings → Telegram</b>, scan the QR code shown there and tap <b>Start</b>. Send a book's photos as
 an album (= one book), or one by one then <b>✅ Next book</b>. Each book comes back as a card with buttons: <b>✅ Looks right</b>,

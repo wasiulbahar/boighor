@@ -25,7 +25,7 @@ from flask import Flask, abort, jsonify, redirect, render_template, request, sen
 
 import pipeline
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 PORT = 5000          # PC browser (http://127.0.0.1:5000)
 PHONE_PORT = 5443    # phone (https: browsers only allow the live camera on secure pages)
 HERE = Path(getattr(sys, "_MEIPASS", Path(__file__).parent))
@@ -42,9 +42,10 @@ BOOK_FIELDS = ["isbn13", "isbn10", "isbn_source", "title", "title_en", "subtitle
 PERSONAL_FIELDS = ["shelf", "rating", "review", "date_read", "tags", "location", "lent_to", "copies", "notes"]
 SYSTEM_FIELDS = ["status", "problems", "created_at", "updated_at", "edited",  # edited: fields the user changed
                  "attempts", "retry_at",  # offline retries
-                 "tg_chat", "tg_group", "tg_notified", "uid"]  # sent through Telegram: chat, album, result sent back
+                 "tg_chat", "tg_group", "tg_notified", "uid",
+                 "dirty"]  # dirty: changed on this PC, not yet sent to Boighor online  # sent through Telegram: chat, album, result sent back
 # corners: detected/user book corners (JSON); crop: straightened file; crop_by: auto | user | off
-PHOTO_FIELDS = ["corners", "crop", "crop_by", "kind_by"]  # kind_by: 'user' when chosen on the PC
+PHOTO_FIELDS = ["corners", "crop", "crop_by", "kind_by", "remote_id"]  # remote_id: photo in Boighor online  # kind_by: 'user' when chosen on the PC
 KIND_NAME = {"cover": "cover", "details": "details", "barcode": "barcode"}
 EDITABLE = [f for f in BOOK_FIELDS if f not in ("isbn_source", "source", "read_by", "duplicate_of", "cover_url")]
 SHELVES = ["", "Read", "Reading", "To read"]
@@ -84,6 +85,7 @@ def init_db():
         c.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
         # Telegram backup: each photo file posted to the backup channel (file_id lets a new PC download it)
         c.execute("CREATE TABLE IF NOT EXISTS tg_backup (path TEXT PRIMARY KEY, file_id TEXT, message_id INTEGER)")
+        c.execute("CREATE TABLE IF NOT EXISTS online_deleted (uid TEXT PRIMARY KEY)")  # deleted here, tell online
         # import: photos waiting to be grouped into books. status: new -> ready (read) -> done (added) | error
         c.execute("CREATE TABLE IF NOT EXISTS imports (id INTEGER PRIMARY KEY AUTOINCREMENT, file TEXT, name TEXT, "
                   "folder TEXT, sha1 TEXT, taken REAL, seq REAL, kind TEXT, kind_by TEXT, isbn TEXT, split TEXT, "
@@ -227,8 +229,8 @@ def process_one(bid):
         fields, problems = {}, [f"Processing error: {e.__class__.__name__}: {e}"]
     status = "review" if problems or s["review_mode"] == "all" else "final"
     sets = ", ".join(f"{k}=?" for k in fields)
-    run(f"UPDATE books SET {sets + ', ' if sets else ''}status=?, problems=?, updated_at=?, attempts=0, retry_at=NULL "
-        "WHERE id=?", (*fields.values(), status, json.dumps(problems, ensure_ascii=False), now(), bid))
+    run(f"UPDATE books SET {sets + ', ' if sets else ''}status=?, problems=?, updated_at=?, attempts=0, retry_at=NULL, "
+        "dirty='1' WHERE id=?", (*fields.values(), status, json.dumps(problems, ensure_ascii=False), now(), bid))
     sync_folder(bid)
 
 
@@ -1630,6 +1632,150 @@ def tg_restore():
         set_setting("tgb_status", f"Restore stopped: {e.__class__.__name__}: {e}")
 
 
+# ---------------- Boighor online (the Telegram bot that runs without a PC) ----------------
+# This PC keeps a full copy: books added in the bot come down with their photos; changes made here go up.
+# A book changed here and online since the last sync: this PC's version wins (it's the same person).
+ONLINE_URL = "https://boighor-bot.boighor-online.workers.dev"
+ONLINE_FIELDS = ["isbn13", "isbn10", "title", "title_en", "subtitle", "authors", "authors_en", "translator", "editor",
+                 "publisher", "edition", "first_published", "year", "pages", "language", "printer", "price",
+                 "cover_artist", "categories", "description", "source", "shelf", "rating", "location", "notes", "tags"]
+ONLINE_LOCK = threading.Lock()
+
+
+class OnlineGone(Exception):
+    """The online side no longer knows this PC (unlinked, or the online library was deleted)."""
+
+
+def online_url():
+    return (get_settings().get("online_url") or ONLINE_URL).rstrip("/")
+
+
+def online_call(method, path, body=None, raw=False):
+    s = get_settings()
+    r = requests.request(method, online_url() + path, json=body, timeout=60,
+                         headers={"authorization": f"Bearer {s.get('online_token', '')}"})
+    if r.status_code == 401:
+        raise OnlineGone((r.json() if "json" in r.headers.get("content-type", "") else {}).get("error")
+                         or "This PC isn't connected any more.")
+    r.raise_for_status()
+    return r.content if raw else r.json()
+
+
+def online_connect(code) -> str:
+    try:
+        r = requests.post(online_url() + "/api/pair", json={"code": code.strip()}, timeout=30)
+        j = r.json()
+    except (requests.RequestException, ValueError) as e:
+        return f"Couldn't reach Boighor online ({e.__class__.__name__}). Check the internet and try again."
+    if not j.get("token"):
+        return j.get("error") or "That code didn't work."
+    for k, v in (("online_token", j["token"]), ("online_epoch", j.get("epoch", "")), ("online_cursor", "0"),
+                 ("online_error", ""), ("online_last", "")):
+        set_setting(k, v)
+    run("UPDATE books SET dirty='1' WHERE status IN ('review','final')")  # first sync: this PC's books go up too
+    threading.Thread(target=online_sync, daemon=True).start()
+    return "Connected to Boighor online. Your books are syncing now."
+
+
+def online_disconnect(why=""):
+    for k in ("online_token", "online_cursor", "online_epoch"):
+        set_setting(k, "")
+    run("DELETE FROM online_deleted")
+    set_setting("online_error", why)
+
+
+def online_sync():
+    """Push this PC's changes, then pull the online ones (books + photos). Safe to call any time."""
+    if not get_settings().get("online_token") or not ONLINE_LOCK.acquire(blocking=False):
+        return
+    try:
+        online_push()
+        online_pull()
+        set_setting("online_last", now())
+        set_setting("online_error", "")
+    except OnlineGone as e:
+        online_disconnect(f"Disconnected: {e} This PC's books and photos are all kept.")
+    except Exception as e:
+        print(f"{now()} online sync: {e.__class__.__name__}: {e}")
+        set_setting("online_error", f"Will retry: {e.__class__.__name__}")
+    finally:
+        ONLINE_LOCK.release()
+
+
+def online_push():
+    rows = q("SELECT * FROM books WHERE dirty='1' AND status IN ('review','final') ORDER BY id LIMIT 300")
+    gone = [r["uid"] for r in q("SELECT uid FROM online_deleted")]
+    if not rows and not gone:
+        return
+    items = [{"uid": tg_uid(r["id"]), "status": r["status"], "created_at": r["created_at"],
+              "problems": json.loads(r["problems"] or "[]"), "edited": json.loads(r["edited"] or "[]"),
+              "data": {f: r[f] or "" for f in ONLINE_FIELDS}} for r in rows]
+    items += [{"uid": u, "deleted": True} for u in gone]
+    online_call("POST", "/api/push", {"books": items})
+    for r in rows:  # unless it was changed again meanwhile
+        run("UPDATE books SET dirty=NULL WHERE id=? AND updated_at=?", (r["id"], r["updated_at"]))
+    for u in gone:
+        run("DELETE FROM online_deleted WHERE uid=?", (u,))
+
+
+def online_pull():
+    while True:
+        s = get_settings()
+        ch = online_call("GET", f"/api/changes?since={int(s.get('online_cursor') or 0)}")
+        if s.get("online_epoch") and ch.get("epoch") != s["online_epoch"]:
+            raise OnlineGone("the online library was deleted (/deleteme).")
+        for rb in ch.get("books", []):
+            online_take(rb)
+        for uid in ch.get("deleted", []):
+            b = q("SELECT id, dirty FROM books WHERE uid=?", (uid,), one=True)
+            if b and b["dirty"] != "1":
+                delete_book(b["id"], tell_online=False)
+        set_setting("online_cursor", str(ch.get("cursor", 0)))
+        if not ch.get("more"):
+            return
+
+
+def online_take(rb):
+    """One book from online: create or update it here, and download photos this PC doesn't have yet."""
+    local = q("SELECT * FROM books WHERE uid=?", (rb["uid"],), one=True)
+    if local and (local["dirty"] == "1" or local["status"] in ("queued", "processing", "capturing")):
+        return  # changed here too (this PC wins), or being read here right now
+    vals = {f: str((rb.get("data") or {}).get(f) or "") for f in ONLINE_FIELDS}
+    status = rb.get("status") if rb.get("status") in ("review", "final") else "final"
+    problems = json.dumps(rb.get("problems") or [], ensure_ascii=False)
+    if local:
+        bid = local["id"]
+        edited = sorted(set(json.loads(local["edited"] or "[]")) | set(rb.get("edited") or []))
+        sets = ", ".join(f"{k}=?" for k in vals)
+        run(f"UPDATE books SET {sets}, status=?, problems=?, edited=?, updated_at=? WHERE id=?",
+            (*vals.values(), status, problems, json.dumps(edited), now(), bid))
+    else:
+        cols = ", ".join(vals)
+        bid = run(f"INSERT INTO books ({cols}, uid, status, problems, edited, created_at, updated_at) "
+                  f"VALUES ({', '.join('?' * len(vals))}, ?, ?, ?, ?, ?, ?)",
+                  (*vals.values(), rb["uid"], status, problems, json.dumps(rb.get("edited") or []),
+                   (rb.get("created_at") or now())[:19], now()))
+    have = {r["remote_id"] for r in q("SELECT remote_id FROM photos WHERE book_id=? AND remote_id IS NOT NULL", (bid,))}
+    new_photo = False
+    for ph in rb.get("photos") or []:
+        if str(ph["pid"]) in have:
+            continue
+        name = save_photo(io.BytesIO(online_call("GET", f"/api/photo/{ph['pid']}", raw=True)), bid)
+        kind = ph.get("kind") if ph.get("kind") in ("cover", "details", "barcode") else None
+        run("INSERT INTO photos (book_id, file, kind, kind_by, remote_id, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (bid, name, kind, "user" if kind else None, str(ph["pid"]), now()))
+        new_photo = True
+    if new_photo:
+        auto_crop(bid)  # straightened copies for the PC, like photos taken here
+    sync_folder(bid)
+
+
+def online_loop():
+    while True:
+        time.sleep(60)
+        online_sync()
+
+
 # ---------------- pages ----------------
 @app.context_processor
 def common():
@@ -1689,11 +1835,14 @@ def save_book(bid, vals, finalise=False):
         status = "final"
         vals["problems"] = "[]"
     sets = ", ".join(f"{k}=?" for k in vals)
-    run(f"UPDATE books SET {sets}, status=?, updated_at=? WHERE id=?", (*vals.values(), status, now(), bid))
+    run(f"UPDATE books SET {sets}, status=?, updated_at=?, dirty='1' WHERE id=?", (*vals.values(), status, now(), bid))
     sync_folder(bid)  # folder name follows the title
 
 
-def delete_book(bid):
+def delete_book(bid, tell_online=True):
+    b = q("SELECT uid FROM books WHERE id=?", (bid,), one=True)
+    if tell_online and b and b["uid"] and get_settings().get("online_token"):
+        run("INSERT OR IGNORE INTO online_deleted VALUES (?)", (b["uid"],))
     for p in photos_of(bid):
         for f in (p["file"], p["crop"]):
             if f:
@@ -1739,6 +1888,11 @@ def settings_page():
             chats.pop(action.split(":", 1)[1], None)
             set_setting("telegram_chats", json.dumps(chats, ensure_ascii=False))
             msg = "Removed. That Telegram account can't use your bot any more."
+        elif action == "online_connect":
+            msg = online_connect(request.form.get("online_code", ""))
+        elif action == "online_disconnect":
+            online_disconnect()
+            msg = "Disconnected from Boighor online. Everything on this PC is kept. (In the bot, /pc → Unlink stops it there too.)"
         elif action == "tg_restore":
             set_setting("tgb_status", "Restoring…")
             threading.Thread(target=tg_restore, daemon=True).start()
@@ -1799,7 +1953,8 @@ def settings_page():
         (Path(bf) / BACKUP_NAME / "library.db").exists() or (Path(bf) / "library.db").exists())
     return render_template("settings.html", s=s, masked=masked, msg=msg, data_dir=DATA, folder=photos_folder(),
                            tg_link=tg_link(), tg_chats=tg_chats(), guesses=cloud_guesses(), can_restore=can_restore,
-                           tgb=tgb_info())
+                           tgb=tgb_info(), online_books=q("SELECT COUNT(*) n FROM books WHERE uid IS NOT NULL AND "
+                                                          "status IN ('review','final')", one=True)["n"])
 
 
 def tgb_info():
@@ -1811,6 +1966,13 @@ def tgb_info():
             "status": s.get("tgb_status"), "last": (s.get("tgb_last") or "").replace("T", " ")[:16],
             "done": done, "total": total,
             "can_restore": bool(s.get("telegram_backup_chat")) and (empty or s.get("tgb_restoring") == "1")}
+
+
+@app.post("/settings/online-sync")
+def online_sync_now():
+    online_sync()
+    s = get_settings()
+    return jsonify(ok=not s.get("online_error"), message=s.get("online_error") or f"Synced at {s.get('online_last', '')[11:16]}")
 
 
 @app.get("/settings/tgb-status")
@@ -1973,6 +2135,8 @@ def main():
     threading.Thread(target=tg_poller, daemon=True).start()
     threading.Thread(target=tg_ticker, daemon=True).start()
     threading.Thread(target=backup_loop, daemon=True).start()
+    threading.Thread(target=online_sync, daemon=True).start()
+    threading.Thread(target=online_loop, daemon=True).start()
     import logging
     from werkzeug.serving import make_server
     logging.getLogger("werkzeug").setLevel(logging.ERROR if tray else logging.INFO)

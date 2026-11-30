@@ -482,6 +482,140 @@ def main():
     A.tg, A.tg_download = real_tg, real_dl
     print("ok restore from Telegram")
 
+    # Boighor online sync (the online service faked, behaving like online/src/index.js's /api)
+    import http.server
+    import threading as th
+    import time as tm
+    from urllib.parse import urlparse, parse_qs
+    cover_bytes = (inbox / "r02" / "cover.jpg").read_bytes()
+    st = {"rev": 1, "epoch": "E1", "tomb": {}, "status401": False,
+          "books": {"r1aaaaaa": {"uid": "r1aaaaaa", "status": "final", "rev": 1, "edited": [], "problems": [],
+                                 "created_at": "2026-11-30T10:00:00", "photos": [{"pid": 1, "kind": "cover"}],
+                                 "data": {"title": "অনলাইন বই", "authors": "লেখক", "isbn13": "9789846345070"}}}}
+
+    class Fake(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def reply(self, obj, code=200, raw=None):
+            body = raw if raw is not None else json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("content-type", "image/jpeg" if raw is not None else "application/json")
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def authed(self):
+            if st["status401"] or self.headers.get("authorization") != "Bearer 4242.s3cret":
+                self.reply({"error": "This PC isn't connected"}, 401)
+                return False
+            return True
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            if not self.authed():
+                return
+            if u.path == "/api/changes":
+                since = int(parse_qs(u.query).get("since", ["0"])[0])
+                books = [b for b in st["books"].values() if b["rev"] > since]
+                return self.reply({"epoch": st["epoch"], "cursor": st["rev"], "more": False, "books": books,
+                                   "deleted": [x for x, r in st["tomb"].items() if r > since]})
+            if u.path.startswith("/api/photo/"):
+                return self.reply(None, raw=cover_bytes)
+            self.reply({}, 404)
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("content-length", 0))) or b"{}")
+            if self.path == "/api/pair":
+                return (self.reply({"token": "4242.s3cret", "epoch": st["epoch"]}) if body.get("code") == "4242-abcd"
+                        else self.reply({"error": "That code isn't valid any more."}, 400))
+            if not self.authed():
+                return
+            for it in body.get("books", []):
+                st["rev"] += 1
+                if it.get("deleted"):
+                    st["books"].pop(it["uid"], None)
+                    st["tomb"][it["uid"]] = st["rev"]
+                    continue
+                b = st["books"].setdefault(it["uid"], {"uid": it["uid"], "photos": [], "edited": [], "problems": [],
+                                                       "created_at": it.get("created_at"), "data": {}})
+                b.update(status=it["status"], rev=st["rev"], problems=it.get("problems", []))
+                b["data"].update(it.get("data", {}))
+            self.reply({"ok": True, "seq": st["rev"]})
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+    th.Thread(target=srv.serve_forever, daemon=True).start()
+    A.set_setting("online_url", f"http://127.0.0.1:{srv.server_address[1]}")
+
+    def wait_sync():
+        while A.ONLINE_LOCK.locked():
+            tm.sleep(0.1)
+        A.online_sync()
+
+    A.run("UPDATE books SET status='final' WHERE status IN ('queued','processing')")
+    local_books = A.q("SELECT COUNT(*) n FROM books WHERE status IN ('review','final')", one=True)["n"]
+    page = c.post("/settings", data={"action": "online_connect", "online_code": "4242-0000"}).get_data(as_text=True)
+    assert "valid any more" in page and not A.get_settings().get("online_token")
+    c.post("/settings", data={"action": "online_connect", "online_code": "4242-abcd"})
+    assert A.get_settings()["online_token"] == "4242.s3cret"
+    wait_sync()
+    assert len(st["books"]) == local_books + 1, "this PC's books went up on connect"
+    r1 = A.q("SELECT * FROM books WHERE uid='r1aaaaaa'", one=True)
+    assert r1 and r1["title"] == "অনলাইন বই" and r1["status"] == "final" and r1["dirty"] is None
+    ph = A.photos_of(r1["id"])
+    assert len(ph) == 1 and ph[0]["kind"] == "cover" and (A.PHOTOS / ph[0]["file"]).exists(), "photo downloaded"
+    assert (next(A.photos_folder().glob(f"{r1['id']:04d} - *")) / "cover.jpg").exists(), "and in the Pictures folder"
+    wait_sync()
+    assert len(A.photos_of(r1["id"])) == 1, "photos aren't downloaded twice"
+    page = c.get("/settings").get_data(as_text=True)
+    assert "Connected ✓" in page and "4242.s3cret" not in page
+
+    # edit here -> goes up
+    c.post(f"/book/{r1['id']}", data={"action": "save", "title": "পিসিতে বদল", "rating": "5"})
+    wait_sync()
+    assert st["books"]["r1aaaaaa"]["data"]["title"] == "পিসিতে বদল" and st["books"]["r1aaaaaa"]["data"]["rating"] == "5"
+    assert A.q("SELECT dirty FROM books WHERE uid='r1aaaaaa'", one=True)["dirty"] is None
+    # edit online -> comes down
+    st["rev"] += 1
+    st["books"]["r1aaaaaa"].update(rev=st["rev"])
+    st["books"]["r1aaaaaa"]["data"]["title"] = "অনলাইনে বদল"
+    wait_sync()
+    assert A.q("SELECT title FROM books WHERE uid='r1aaaaaa'", one=True)["title"] == "অনলাইনে বদল"
+    # both changed: this PC wins
+    c.post(f"/book/{r1['id']}", data={"action": "save", "title": "দুই জায়গায় - পিসি"})
+    st["rev"] += 1
+    st["books"]["r1aaaaaa"].update(rev=st["rev"])
+    st["books"]["r1aaaaaa"]["data"]["title"] = "দুই জায়গায় - অনলাইন"
+    wait_sync()
+    assert A.q("SELECT title FROM books WHERE uid='r1aaaaaa'", one=True)["title"] == "দুই জায়গায় - পিসি"
+    assert st["books"]["r1aaaaaa"]["data"]["title"] == "দুই জায়গায় - পিসি"
+    # deleted online -> deleted here
+    st["rev"] += 1
+    st["books"].pop("r1aaaaaa")
+    st["tomb"]["r1aaaaaa"] = st["rev"]
+    wait_sync()
+    assert not A.q("SELECT 1 FROM books WHERE uid='r1aaaaaa'", one=True)
+    # deleted here -> deleted online
+    victim = A.q("SELECT id, uid FROM books WHERE uid IS NOT NULL AND status IN ('review','final') LIMIT 1", one=True)
+    c.post(f"/book/{victim['id']}", data={"action": "delete"})
+    wait_sync()
+    assert victim["uid"] not in st["books"] and victim["uid"] in st["tomb"]
+    # online library deleted (/deleteme): this PC disconnects and keeps everything
+    kept = A.q("SELECT COUNT(*) n FROM books", one=True)["n"]
+    st["epoch"] = "E2"
+    wait_sync()
+    s = A.get_settings()
+    assert not s.get("online_token") and "deleted" in s["online_error"]
+    assert A.q("SELECT COUNT(*) n FROM books", one=True)["n"] == kept, "nothing deleted on the PC"
+    # unlinked from the bot (401): same
+    st["epoch"] = "E1"
+    c.post("/settings", data={"action": "online_connect", "online_code": "4242-abcd"})
+    st["status401"] = True
+    wait_sync()
+    assert not A.get_settings().get("online_token")
+    srv.shutdown()
+    print("ok Boighor online sync")
+
     # https certificate is created once and reused
     assert A.ensure_cert() == A.ensure_cert()
 

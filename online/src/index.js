@@ -25,6 +25,20 @@ export default {
       }
       return new Response("ok");
     }
+    if (req.method === "POST" && url.pathname === "/api/pair") {  // Boighor on the PC, with the code from /pc
+      const { code } = await req.json().catch(() => ({}));
+      const chat = String(code || "").trim().split("-")[0];
+      if (!/^\d{3,20}$/.test(chat)) return Response.json({ error: "That doesn't look like a code from the bot's /pc." }, { status: 400 });
+      const r = await env.LIB.get(env.LIB.idFromName(chat)).pair(String(code).trim());
+      return Response.json(r, { status: r.error ? 400 : 200 });
+    }
+    if (url.pathname.startsWith("/api/")) {  // the PC's sync calls: "Authorization: Bearer <chat>.<secret>"
+      const token = (req.headers.get("authorization") || "").replace(/^Bearer /, "");
+      const chat = token.split(".")[0];
+      if (!/^\d{3,20}$/.test(chat)) return Response.json({ error: "Not connected" }, { status: 401 });
+      const body = req.method === "POST" ? await req.json().catch(() => ({})) : null;
+      return env.LIB.get(env.LIB.idFromName(chat)).api(token, url.pathname, Object.fromEntries(url.searchParams), body);
+    }
     if (url.pathname === "/setup" && env.WEBHOOK_SECRET && url.searchParams.get("secret") === env.WEBHOOK_SECRET) {
       const call = (m, p) => fetch(`${env.TG_API}/bot${env.BOT_TOKEN}/${m}`, {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(p) }).then(r => r.json());
@@ -54,6 +68,107 @@ export class Library extends DurableObject {
     this.sql.exec(`CREATE TABLE IF NOT EXISTS photos (id INTEGER PRIMARY KEY, book_id INTEGER, file_id TEXT,
       ftype TEXT, card_id TEXT, kind TEXT, created_at INTEGER)`);
     this.sql.exec("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)");
+    // change tracking for the PC sync: every book change gets the next number (rev); deletions leave a tombstone
+    const cols = this.all("PRAGMA table_info(books)").map(r => r.name);
+    if (!cols.includes("rev")) this.sql.exec("ALTER TABLE books ADD COLUMN rev INTEGER DEFAULT 0");
+    if (!cols.includes("mtime")) this.sql.exec("ALTER TABLE books ADD COLUMN mtime INTEGER DEFAULT 0");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS seq (n INTEGER)");
+    if (!this.one("SELECT n FROM seq")) this.sql.exec("INSERT INTO seq VALUES (0)");
+    this.sql.exec("CREATE TABLE IF NOT EXISTS tomb (uid TEXT PRIMARY KEY, rev INTEGER)");
+    const bump = "UPDATE seq SET n=n+1;";
+    const now = "CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER)";
+    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS b_ins AFTER INSERT ON books BEGIN ${bump}
+      UPDATE books SET rev=(SELECT n FROM seq), mtime=${now} WHERE rowid=NEW.rowid; END`);
+    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS b_upd AFTER UPDATE OF data, status, problems, edited ON books BEGIN ${bump}
+      UPDATE books SET rev=(SELECT n FROM seq), mtime=${now} WHERE rowid=NEW.rowid; END`);
+    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS b_del AFTER DELETE ON books BEGIN ${bump}
+      INSERT OR REPLACE INTO tomb VALUES (OLD.uid, (SELECT n FROM seq)); END`);
+    this.sql.exec(`CREATE TRIGGER IF NOT EXISTS p_ins AFTER INSERT ON photos BEGIN ${bump}
+      UPDATE books SET rev=(SELECT n FROM seq) WHERE id=NEW.book_id; END`);
+    if (!this.get("epoch")) this.set("epoch", crypto.randomUUID());  // a new value after /deleteme
+  }
+
+  // ---------- PC sync (Boighor on the PC keeps a full copy: books + photos) ----------
+  async pair(code) {
+    const p = JSON.parse(this.get("pair") || "null");
+    if (!p || p.code !== code || Date.now() > p.exp) return { error: "That code isn't valid any more. Send /pc to the bot for a new one." };
+    this.set("pair", null);
+    const secret = L.hex(24);
+    const tokens = JSON.parse(this.get("pc_tokens") || "[]");
+    tokens.push(await L.sha256(secret));
+    this.set("pc_tokens", JSON.stringify(tokens));
+    this.chat = Number(this.get("chat"));
+    await this.send("💻 Your PC is connected. Books you add here now also go to Boighor on your PC, with their photos.");
+    return { token: `${this.get("chat")}.${secret}`, epoch: this.get("epoch") };
+  }
+
+  async api(token, path, query, body) {
+    const tokens = JSON.parse(this.get("pc_tokens") || "[]");
+    if (!tokens.includes(await L.sha256(String(token).split(".")[1] || ""))) {
+      return Response.json({ error: "This PC isn't connected (it was unlinked, or the online library was deleted)." }, { status: 401 });
+    }
+    this.chat = Number(this.get("chat"));
+    if (path === "/api/changes") return Response.json(this.changes(Number(query.since || 0)));
+    const pm = path.match(/^\/api\/photo\/(\d+)$/);
+    if (pm) {
+      const p = this.one("SELECT file_id FROM photos WHERE id=?", Number(pm[1]));
+      if (!p) return new Response("no such photo", { status: 404 });
+      const f = await this.tg("getFile", { file_id: p.file_id });
+      const r = await fetch(`${this.env.TG_API}/file/bot${this.env.BOT_TOKEN}/${f.file_path}`);
+      return new Response(r.body, { status: r.status, headers: { "content-type": "image/jpeg" } });
+    }
+    if (path === "/api/push") {
+      await this.push(body?.books || []);
+      await this.schedule();
+      return Response.json({ ok: true, seq: this.one("SELECT n FROM seq").n });
+    }
+    return new Response("not found", { status: 404 });
+  }
+
+  changes(since) {
+    const seq = this.one("SELECT n FROM seq").n;
+    const rows = this.all("SELECT id, rev FROM books WHERE rev>? AND status IN ('review','final') ORDER BY rev LIMIT 100", since);
+    const more = rows.length === 100;
+    const cursor = more ? rows[rows.length - 1].rev : seq;
+    return {
+      epoch: this.get("epoch"), cursor, more,
+      books: rows.map(r => {
+        const b = this.book(r.id);
+        const row = this.one("SELECT mtime FROM books WHERE id=?", r.id);
+        return { uid: b.uid, num: b.id, status: b.status, problems: b.problems, edited: b.edited, created_at: b.created_at,
+          mtime: row.mtime, data: Object.fromEntries([...L.BOOK_FIELDS, ...L.PERSONAL_FIELDS].filter(k => b[k]).map(k => [k, b[k]])),
+          photos: this.photos(r.id).map(p => ({ pid: p.id, kind: p.kind || "" })) };
+      }),
+      deleted: this.all("SELECT uid FROM tomb WHERE rev>? AND rev<=?", since, cursor).map(r => r.uid),
+    };
+  }
+
+  /** Changes made on the PC. The PC's version wins: it only sends what the user changed there. */
+  async push(items) {
+    for (const it of items.slice(0, 500)) {
+      if (!it.uid || typeof it.uid !== "string") continue;
+      const id = this.byUid(it.uid);
+      if (it.deleted) {
+        if (id) { this.sql.exec("DELETE FROM photos WHERE book_id=?", id); this.sql.exec("DELETE FROM books WHERE id=?", id); this.renumber(); }
+        continue;
+      }
+      const fields = Object.fromEntries(Object.entries(it.data || {})
+        .filter(([k]) => L.BOOK_FIELDS.includes(k) || L.PERSONAL_FIELDS.includes(k)).map(([k, v]) => [k, String(v ?? "").slice(0, 4000)]));
+      const status = ["review", "final"].includes(it.status) ? it.status : "final";
+      const problems = JSON.stringify(Array.isArray(it.problems) ? it.problems.slice(0, 10).map(String) : []);
+      if (id) {
+        const r = this.one("SELECT data, edited, status FROM books WHERE id=?", id);
+        const data = { ...JSON.parse(r.data || "{}"), ...fields };
+        const edited = [...new Set([...JSON.parse(r.edited || "[]"), ...(it.edited || [])])];
+        const busy = ["queued", "processing", "capturing"].includes(r.status);
+        this.sql.exec("UPDATE books SET data=?, edited=?, status=?, problems=? WHERE id=?", JSON.stringify(data),
+          JSON.stringify(edited), busy ? r.status : status, busy ? "[]" : problems, id);
+      } else {
+        this.sql.exec("INSERT INTO books (uid, status, data, problems, edited, created_at, updated_at, notify) VALUES (?, ?, ?, ?, ?, ?, ?, 0)",
+          it.uid, status, JSON.stringify(fields), problems, JSON.stringify(it.edited || []),
+          String(it.created_at || new Date().toISOString()).slice(0, 19), Date.now());
+      }
+    }
   }
 
   // ---------- small helpers ----------
@@ -132,6 +247,15 @@ export class Library extends DurableObject {
         this.set("await_key", "1");
         return this.send((hasKey ? "✅ You have a Gemini key saved. To change it, paste a new one.\n\n" : "") + L.KEY_HELP);
       case "/cancel": return this.send("OK, nothing changed.", { reply_markup: L.MENU });
+      case "/pc": {
+        const code = `${this.chat}-${L.hex(4)}`;
+        this.set("pair", JSON.stringify({ code, exp: Date.now() + 600_000 }));
+        const linked = JSON.parse(this.get("pc_tokens") || "[]").length;
+        return this.send("💻 Connect Boighor on your PC\n\nOn the PC: Boighor → Settings → Boighor online → paste this code "
+          + `(it works once, for 10 minutes):\n\n${code}\n\nThen every book you add here also lands on your PC with its photos, `
+          + "and changes go both ways." + (linked ? `\n\n✅ ${linked} PC${linked > 1 ? "s" : ""} connected now.` : ""),
+        linked ? { reply_markup: { inline_keyboard: [[{ text: "Unlink all PCs", callback_data: "pcoff" }]] } } : {});
+      }
       case "/next": return this.nextBook();
       case "/privacy":
         return this.send("🔒 What Boighor stores for you: your books' details (title, author, …), the Telegram IDs of "
@@ -406,6 +530,12 @@ export class Library extends DurableObject {
       await this.tg("editMessageText", { chat_id: msg.chat.id, message_id: msg.message_id,
         text: "🗑 Everything is deleted: your catalog and your Gemini key. Send /start to begin again." }).catch(() => {});
       return "Deleted";
+    }
+    if (data === "pcoff") {
+      this.set("pc_tokens", "[]");
+      await this.tg("editMessageText", { chat_id: msg.chat.id, message_id: msg.message_id,
+        text: "💻 All PCs are unlinked. Send /pc to connect one again." }).catch(() => {});
+      return "Unlinked";
     }
     if (data === "nowipe") {
       await this.tg("editMessageText", { chat_id: msg.chat.id, message_id: msg.message_id, text: "OK, nothing deleted." }).catch(() => {});

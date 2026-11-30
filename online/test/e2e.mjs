@@ -167,6 +167,61 @@ try {
   assert.match(text(await waitFor(c => c.method === "sendMessage" && c.params.chat_id === 777, "other user's stats", s)), /0 books/);
   console.log("ok separate libraries");
 
+  // ---- PC sync: /pc code -> pair -> changes (books + photos) -> push from the PC -> unlink ----
+  const api = (path, token, body) => fetch(`${W}${path}`, { method: body ? "POST" : "GET",
+    headers: { "content-type": "application/json", ...(token ? { authorization: `Bearer ${token}` } : {}) },
+    body: body ? JSON.stringify(body) : undefined });
+  s = since();
+  await msg({ text: "/pc" });
+  const code = text(await waitFor(c => c.method === "sendMessage" && /Connect Boighor on your PC/.test(text(c)), "/pc code", s))
+    .match(/\n(4242-[0-9a-f]{8})\n/)[1];
+  assert.equal((await api("/api/pair", null, { code: "4242-00000000" })).status, 400, "wrong code refused");
+  s = since();
+  const pair = await (await api("/api/pair", null, { code })).json();
+  assert.ok(pair.token?.startsWith("4242.") && pair.epoch, JSON.stringify(pair));
+  await waitFor(c => c.method === "sendMessage" && /PC is connected/.test(text(c)), "connected message", s);
+  assert.equal((await api("/api/pair", null, { code })).status, 400, "a code works once");
+  assert.equal((await api("/api/changes?since=0", "4242.wrong")).status, 401, "bad token refused");
+  assert.equal((await api("/api/changes?since=0", "777." + pair.token.split(".")[1])).status, 401, "token is per user");
+
+  let ch = await (await api("/api/changes?since=0", pair.token)).json();
+  assert.equal(ch.epoch, pair.epoch);
+  assert.equal(ch.books.length, 1, "the one remaining book");
+  assert.equal(ch.deleted.length, 1, "the deleted book is reported");
+  const remote = ch.books[0];
+  assert.equal(remote.uid, card2Uid);
+  assert.match(remote.data.title, /ঠার/);
+  assert.equal(remote.photos.length, 1);
+  const photo = await api(`/api/photo/${remote.photos[0].pid}`, pair.token);
+  assert.equal(Buffer.from(await photo.arrayBuffer()).length, IMG.length, "photo bytes come through");
+  ch = await (await api(`/api/changes?since=${ch.cursor}`, pair.token)).json();
+  assert.equal(ch.books.length + ch.deleted.length, 0, "nothing new");
+
+  // the PC edits a book, adds one of its own, and deletes nothing yet
+  await api("/api/push", pair.token, { books: [
+    { uid: remote.uid, status: "final", data: { title: "PC-edited title", shelf: "Read" }, edited: ["title"] },
+    { uid: "pc000001", status: "final", data: { title: "A PC-only book", authors: "Someone" }, created_at: "2026-11-01T10:00:00" }] });
+  ch = await (await api(`/api/changes?since=${ch.cursor}`, pair.token)).json();
+  assert.deepEqual(ch.books.map(b => b.data.title).sort(), ["A PC-only book", "PC-edited title"]);
+  s = since();
+  await msg({ text: "📚 Recent" });
+  assert.match(text(await waitFor(c => c.method === "sendMessage", "recent with PC book", s)), /A PC-only book[\s\S]*PC-edited title|PC-edited title[\s\S]*A PC-only book/);
+  // a re-read keeps the PC's edit
+  s = since();
+  await press(`rr:${remote.uid}`);
+  assert.match(text(await waitFor(c => c.method === "sendPhoto", "re-read after PC edit", s, 30000)), /PC-edited title/);
+  // the PC deletes its book
+  const before = ch.cursor;
+  await api("/api/push", pair.token, { books: [{ uid: "pc000001", deleted: true }] });
+  ch = await (await api(`/api/changes?since=${before}`, pair.token)).json();
+  assert.ok(ch.deleted.includes("pc000001"));
+  // unlink from the bot: the PC's token stops working
+  s = since();
+  await press("pcoff", false);
+  await waitFor(c => c.method === "editMessageText" && /unlinked/.test(text(c)), "unlinked", s);
+  assert.equal((await api("/api/changes?since=0", pair.token)).status, 401);
+  console.log("ok PC sync API: pair, changes, photo, push, delete, unlink");
+
   // delete everything
   s = since();
   await press("wipe", false);
