@@ -1,0 +1,19 @@
+{
+  // Boighor online: Telegram webhook -> Worker -> one Durable Object (own SQLite) per Telegram user.
+  "name": "boighor-bot",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "durable_objects": {
+    "bindings": [{ "name": "LIB", "class_name": "Library" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Library"] }],
+  "vars": {
+    "TG_API": "https://api.telegram.org",
+    "GEMINI_API": "https://generativelanguage.googleapis.com/v1beta",
+    "OL_API": "https://openlibrary.org",
+    "GB_API": "https://www.googleapis.com/books/v1",
+    "PRIVACY_URL": "https://wasiulbahar.com/boighor-privacy.html"
+  }
+  // Secrets (wrangler secret put ...): BOT_TOKEN, WEBHOOK_SECRET, KEY_SECRET
+}

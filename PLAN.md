@@ -341,3 +341,23 @@ that failed) to the **Gemini API** (free tier via Google AI Studio) as an option
   (resumable). Bot API limits: 50 MB upload, 20 MB download per file.
 - Next ideas: always-on auto-straighten (Gemini corners when detectors disagree); Google sign-in + live Sheet;
   official shared bot via a Cloudflare Worker relay.
+
+## Online edition (online/): one Telegram bot for everyone, no PC
+- Cloudflare Workers free plan. Telegram webhook -> Worker (checks the webhook secret) -> one Durable Object
+  per Telegram user (`idFromName(chat id)`), each with its own SQLite: books (fields as JSON + status, uid,
+  problems, edited), photos (Telegram file_id only; photos stay in Telegram), kv (encrypted Gemini key,
+  pending edit, daily counter). Private chats only.
+- Reading: Gemini with the user's own key (AES-GCM encrypted with the KEY_SECRET Worker secret; the
+  message holding the key is deleted). One call per book with all photos (inline base64 via node Buffer, so
+  little CPU); flash-latest then flash-lite on 429/5xx; busy -> retry in 1, 2, ... min (alarm), up to 6.
+  Then Open Library + Google Books by ISBN fill gaps. No OCR, no cropping (Gemini reads turned photos).
+- Durable Object alarm: closes albums 5 s after the last photo, idle loose-photo books after 10 min, reads up to
+  3 waiting books per run. Same cards/buttons/menu as the PC bot (minus Turn cover); /key, /privacy,
+  /deleteme (wipes the object). 300 photos per user per day. Book numbers renumber after deletes; buttons
+  use a per-book uid.
+- Excel: hand-made .xlsx (stored zip + inline strings), opens in openpyxl/Excel.
+- Tests: `node --test test/` (helpers) and `node test/e2e.mjs` (real Worker in local workerd vs a fake
+  Telegram/Gemini/Open Library).
+- Deploy: `npx wrangler login`, `npx wrangler secret put BOT_TOKEN|WEBHOOK_SECRET|KEY_SECRET`,
+  `npx wrangler deploy`, then open `https://<worker>/setup?secret=<WEBHOOK_SECRET>` once (sets the webhook
+  and the "/" menu). KEY_SECRET must never change (it decrypts stored keys).

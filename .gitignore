@@ -16,3 +16,8 @@ out/
 
 # your own photos used for testing (not published)
 inbox_web/x01/
+
+# online edition: local-only files
+online/node_modules/
+online/.wrangler/
+online/.dev.vars
