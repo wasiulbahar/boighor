@@ -132,7 +132,7 @@ Menu: ⚠️ To check · 📚 Recent · 📊 Stats · 📤 Excel
 export const KEY_HELP = `🔑 Boighor reads your photos with Google Gemini, using your own free key (it costs nothing).
 
 1. Open aistudio.google.com/apikey and sign in with Google.
-2. Tap "Create API key" and copy it (it starts with AIza).
+2. Tap "Create API key" and copy the key (a long code).
 3. Paste it here.
 
 The key is stored encrypted and the message with it is deleted right away.`;

@@ -1,12 +1,12 @@
 // End-to-end: the real Worker + Durable Object in local workerd (wrangler dev), talking to a fake
 // Telegram / Gemini / Open Library server. Run: node test/e2e.mjs
 import http from "node:http";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync, existsSync } from "node:fs";
 import assert from "node:assert/strict";
 
 const FAKE = 8799, WORKER = 8788;
-const GOOD_KEY = "AIza" + "x".repeat(35);
+const GOOD_KEY = "AQ.Ab8RN6" + "x".repeat(40);  // newer key format, not AIza
 const IMG = readFileSync(new URL("../../inbox_web/r02/cover.jpg", import.meta.url));
 const calls = [];
 let geminiBusy = 0, n = 100;
@@ -45,7 +45,7 @@ await new Promise(r => fake.listen(FAKE, r));
 
 writeFileSync(new URL("../.dev.vars", import.meta.url), "BOT_TOKEN=123:TEST\nWEBHOOK_SECRET=hook-secret\nKEY_SECRET=key-secret\n");
 const base = `http://127.0.0.1:${FAKE}`;
-const wr = spawn("npx", ["wrangler", "dev", "--port", String(WORKER), "--ip", "127.0.0.1", "--persist-to", ".wrangler/e2e-state",
+const wr = spawn("npx", ["wrangler", "dev", "--port", String(WORKER), "--ip", "127.0.0.1", "--persist-to", `.wrangler/e2e-${Date.now()}`,
   "--var", `TG_API:${base}`, "--var", `GEMINI_API:${base}/gemini`, "--var", `OL_API:${base}/ol`, "--var", `GB_API:${base}/gb`],
 { cwd: new URL("..", import.meta.url), shell: true });
 let log = "";
@@ -84,7 +84,7 @@ try {
   await msg({ text: "/start" });
   assert.match(text(await waitFor(c => c.method === "sendMessage", "welcome", s)), /aistudio\.google\.com/);
   s = since();
-  await msg({ text: "AIza" + "y".repeat(35) });
+  await msg({ text: "AQ.Zz9" + "y".repeat(40) });
   assert.match(text(await waitFor(c => c.method === "sendMessage", "bad key reply", s)), /didn't work/);
   s = since();
   await msg({ text: GOOD_KEY });
@@ -177,8 +177,9 @@ try {
   console.log("ok /deleteme");
   console.log("\nE2E ALL OK");
 } finally {
-  wr.kill();
+  // stop the whole wrangler tree (npx -> node -> workerd) before anything else, or it outlives the test
+  if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(wr.pid), "/T", "/F"]);
+  else wr.kill();
   fake.close();
-  if (process.platform === "win32") spawn("taskkill", ["/pid", String(wr.pid), "/T", "/F"]);
   setTimeout(() => process.exit(process.exitCode || 0), 500);
 }

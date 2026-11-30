@@ -9,7 +9,7 @@ const ALBUM_WAIT = 5_000;      // an album is read 5 s after its last photo
 const IDLE_CLOSE = 600_000;    // loose photos: the book closes by itself after 10 quiet minutes
 const DAILY_PHOTOS = 300;      // per user per day (protects the shared free plan)
 const MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest"];
-const KEY_RE = /^AIza[0-9A-Za-z_\-]{30,}$/;
+const KEY_RE = /^[A-Za-z0-9_\-.:]{30,200}$/;  // one long code with no spaces (Google has more than one key format)
 
 export default {
   async fetch(req, env) {
@@ -108,7 +108,10 @@ export class Library extends DurableObject {
     const isImage = m.photo || (doc.mime_type || "").startsWith("image/");
     if (isImage) return this.onPhoto(m);
     if (m.document) return this.send("That file isn't a photo. Send a picture of the book.");
-    if (KEY_RE.test(text)) return this.saveKey(text, m.message_id);
+    // while no key is saved (or after /key), a long code is a key; Google says whether it works
+    if (KEY_RE.test(text) && (!this.get("gkey") || this.get("await_key") || text.startsWith("AIza"))) {
+      return this.saveKey(text, m.message_id);
+    }
     text = L.MENU_WORDS[text] || text;
     const pending = JSON.parse(this.get("pending") || "null");
     if (pending && text && !text.startsWith("/")) return this.applyEdit(pending, text);
@@ -126,6 +129,7 @@ export class Library extends DurableObject {
       case "/help": case "":
         return this.send(L.HELP, { reply_markup: L.MENU });
       case "/key":
+        this.set("await_key", "1");
         return this.send((hasKey ? "✅ You have a Gemini key saved. To change it, paste a new one.\n\n" : "") + L.KEY_HELP);
       case "/cancel": return this.send("OK, nothing changed.", { reply_markup: L.MENU });
       case "/next": return this.nextBook();
@@ -173,6 +177,7 @@ export class Library extends DurableObject {
       return this.send(`❌ That key didn't work: ${(j.error?.message || `HTTP ${r.status}`).slice(0, 150)}\n\nCopy it again from aistudio.google.com/apikey and paste it here.`);
     }
     this.set("gkey", await L.encrypt(key, this.env.KEY_SECRET));
+    this.set("await_key", null);
     const waiting = this.one("SELECT COUNT(*) n FROM books WHERE status='queued'").n;
     return this.send("✅ Key saved (and your message with it deleted).\n\n" + (waiting
       ? `Reading your ${waiting} waiting book${waiting > 1 ? "s" : ""} now.` : "Now send photos of a book: cover, details page, barcode."),
